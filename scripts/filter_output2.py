@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from report_paths import stamped_path
+from scripts.filter_output import _house_blocked
 
 PRED_DIR = Path(__file__).resolve().parent.parent / "predictions"
 
@@ -46,7 +47,7 @@ def main(src=None, dst=None):
         # green league 7d badge
         green = ("rgba(34,197,94,0.15)" in b) and ("League (7d)" in b)
         agrees = "Forebet agrees" in b
-        if green and agrees:
+        if green and agrees and not _house_blocked(b):
             kept.append(b)
     print(f"Filtered {len(kept)}/{len(blocks)} cards")
 
@@ -56,13 +57,14 @@ def main(src=None, dst=None):
     tail = html[script_idx:]
 
     import datetime
-    title = f"Predictions (Filtered2: green League7d + Forebet agrees) — {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}"
+    title = f"Predictions (Filtered2: green League7d + Forebet agrees, no draw-risk/reserve) — {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}"
     head = re.sub(r"<title>.*?</title>", f"<title>{title}</title>", head, count=1)
 
     banner = (
         f'<h1>Predictions Report (Filtered 2)</h1>\n'
         f'<p class="sub">Filtered output — {len(kept)} picks where League (7d) is GREEN (hot) '
-        f'and Forebet agrees. Generated from {src.name}.</p>\n'
+        f'and Forebet agrees; draw-risk-capped and reserve/youth fixtures removed. '
+        f'Generated from {src.name}.</p>\n'
         f'<div class="stats"><div class="stat">Picks <span>{len(kept)}</span></div></div>\n'
     )
 

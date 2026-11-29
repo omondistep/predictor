@@ -465,6 +465,31 @@ class TestDrawNoBet(unittest.TestCase):
         self.assertNotIn("Away", A.COMPLEMENTS)
 
 
+class TestDrawRiskCap(unittest.TestCase):
+    """High draw probability degrades 1X2 side picks even with a clear margin."""
+
+    def test_low_draw_probability_never_caps(self):
+        import predict as P
+        self.assertEqual(P._cap_conf_for_draw_risk("High", 0.26, 0.05), "High")
+        self.assertEqual(P._cap_conf_for_draw_risk("Medium-High", 0.27, 0.30), "Medium-High")
+
+    def test_small_margin_still_caps_from_028(self):
+        import predict as P
+        self.assertEqual(P._cap_conf_for_draw_risk("High", 0.29, 0.05), "Medium")
+        self.assertEqual(P._cap_conf_for_draw_risk("Medium-High", 0.28, 0.10), "Medium")
+
+    def test_high_draw_probability_caps_without_margin_requirement(self):
+        import predict as P
+        self.assertEqual(P._cap_conf_for_draw_risk("Medium-High", 0.31, 0.25), "Medium")
+        self.assertEqual(P._cap_conf_for_draw_risk("High", 0.30, 0.40), "Medium")
+        self.assertEqual(P._cap_conf_for_draw_risk("Near Certain", 0.34, 0.20), "Medium")
+
+    def test_already_low_confidence_is_untouched(self):
+        import predict as P
+        self.assertEqual(P._cap_conf_for_draw_risk("Medium", 0.35, 0.20), "Medium")
+        self.assertEqual(P._cap_conf_for_draw_risk("Low", 0.40, 0.01), "Low")
+
+
 class TestOverFourFiveMeasured(unittest.TestCase):
     """Over 4.5 was missing from SELECTIONS: 554 resolved picks went ungated."""
 
@@ -1725,6 +1750,78 @@ class TestExactLeagueReliability(unittest.TestCase):
         self.assertIn("scored picks", info["reason"])
         self.assertNotIn("1883", info["reason"])
         self.assertIn("edge_pts", info)
+
+
+class TestSelectionAudit(unittest.TestCase):
+    """A pasted selection must be settled by its market, not its side label."""
+
+    BLOCK = """Toledo|CD Torrijos
+Odds
+1.27
+Market
+:
+Double Chance
+ Your Pick: Home
+Results:
+2:2
+Game ID:
+1234
+28/11/26 18:00
+"""
+
+    def test_parse_reads_price_market_pick_and_score(self):
+        import scripts.analyze_selections as A
+        rows = A.parse(self.BLOCK.replace("|", " – "))
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual((r["home"], r["away"]), ("Toledo", "CD Torrijos"))
+        self.assertEqual(r["odds"], 1.27)
+        self.assertEqual(r["market"], "Double Chance")
+        self.assertEqual(r["pick"], "Home")
+        self.assertEqual(r["raw_result"], "2:2")
+        self.assertEqual(r["status"], "resolved")
+
+    def test_pending_and_cancelled_blocks_are_not_scored(self):
+        import scripts.analyze_selections as A
+        pending = self.BLOCK.replace("|", " – ").replace("2:2\n", "")
+        cancelled = self.BLOCK.replace("|", " – ").replace("2:2", "CAN (CAN)")
+        self.assertEqual(A.parse(pending)[0]["status"], "pending")
+        self.assertEqual(A.parse(cancelled)[0]["status"], "cancelled")
+
+    def test_dc_one_x_draw_is_a_win_but_1x2_away_draw_is_a_loss(self):
+        import scripts.analyze_selections as A
+        row = A.parse(self.BLOCK.replace("|", " – "))[0]
+        outcome, market = A.settle(row, {"our_market": "DC", "our_prediction": "1X"})
+        self.assertTrue(outcome)
+        self.assertEqual(market, "DC 1X")
+        row["market"] = "1X2"
+        outcome, market = A.settle(row, {"our_market": "1X2", "our_prediction": "Home win"})
+        self.assertFalse(outcome)
+        self.assertEqual(market, "1X2")
+
+    def test_reserve_fixture_is_blocked(self):
+        import scripts.analyze_selections as A
+        self.assertTrue(A.is_reserve_fixture("Aguilas FC B", "FC Cartagena II"))
+        self.assertFalse(A.is_reserve_fixture("Willem II", "Roda JC"))
+
+
+class TestFilteredOutputHouseRules(unittest.TestCase):
+    """Filtered cards must not reintroduce reserve or draw-capped picks."""
+
+    def test_draw_capped_card_is_blocked(self):
+        from scripts.filter_output import _house_blocked
+        self.assertTrue(_house_blocked('<div class="card" data-draw-risk="1"></div>'))
+        self.assertTrue(_house_blocked('<div class="card">⚠ Draw risk: p_draw 31%</div>'))
+
+    def test_reserve_card_is_blocked(self):
+        from scripts.filter_output import _house_blocked
+        block = '<div class="card"><span class="teams">Aguilas FC B vs FC Cartagena II</span></div>'
+        self.assertTrue(_house_blocked(block))
+
+    def test_senior_roman_numeral_club_is_kept(self):
+        from scripts.filter_output import _house_blocked
+        block = '<div class="card"><span class="teams">Willem II vs Roda JC</span></div>'
+        self.assertFalse(_house_blocked(block))
 
 
 if __name__ == "__main__":

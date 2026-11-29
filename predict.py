@@ -3628,6 +3628,24 @@ def _demote_draw_primary(primary: dict, candidates: list, reasoning: list,
     return primary
 
 
+def _cap_conf_for_draw_risk(conf: str, p_draw: float, margin: float) -> str:
+    """Cap 1X2 side confidence when a high draw probability is unpriced.
+
+    Measured on 10,371 resolved Home/Away picks: p_draw>=.30 with a clear
+    (>=.15) margin hits 39.2% (n=171) against 54.4% (n=7,627) when p_draw<.28.
+    Those picks were labelled Medium-High 35.3% (n=34), well below the bucket's
+    53-57%.  p_draw alone is the signal; requiring a small margin misses most of
+    the affected picks.
+    """
+    if p_draw >= 0.30:
+        if conf in ("Near Certain", "High", "Medium-High"):
+            return "Medium"
+    elif p_draw >= 0.28 and margin <= 0.10:
+        if conf in ("Near Certain", "High", "Medium-High"):
+            return "Medium"
+    return conf
+
+
 def _apply_ml_side_override(primary: dict, candidates: list, reasoning: list,
                             add, ml: dict) -> dict:
     """Let the ML pick the 1X2 side when it disagrees confidently.
@@ -4351,17 +4369,16 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
         elif top_prob >= med_thresh and margin >= med_margin:
             best_12_conf = "Medium"
 
-    # Draw proximity penalty: when Draw is close to top pick, downgrade confidence
-    # Draws are frequently the "default" result when model is uncertain
-    if top_pick != "Draw" and p_draw >= 0.28:
-        if margin <= 0.10:
-            # Draw within 10% of top — strong draw signal, cap at Medium
-            if best_12_conf in ("Near Certain", "High", "Medium-High"):
-                best_12_conf = "Medium"
-        elif margin <= 0.15 and p_draw >= 0.30:
-            # Draw within 15% AND above 30% — moderate draw signal
-            if best_12_conf in ("Near Certain", "High"):
-                best_12_conf = "Medium-High"
+    _draw_risk_capped = False
+    if top_pick != "Draw":
+        _uncapped_conf = best_12_conf
+        best_12_conf = _cap_conf_for_draw_risk(best_12_conf, p_draw, margin)
+        _draw_risk_capped = best_12_conf != _uncapped_conf
+        if _draw_risk_capped:
+            reasoning.append(
+                f"⚠ Draw risk: p_draw={p_draw:.0%} (top margin {margin:.0%}) "
+                f"— confidence capped to {best_12_conf}"
+            )
 
     # Volatility Capping: Reduce confidence for volatile leagues
     vol = profile.get("volatility", 0.1)
@@ -5536,6 +5553,8 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
         "_implied_prob": implied_prob,
         "_odds": odds_val,
         "_poisson_probs": (p_home, p_draw, p_away),
+        "_draw_risk_capped": _draw_risk_capped,
+        "_p_draw": p_draw,
         "_p_over25": p_over, "_p_under25": p_under,
         "_p_btts_yes": p_btss, "_p_btts_no": p_btn,
         "_p_1x": p_1x, "_p_x2": p_x2, "_p_12": p_12,
@@ -6425,6 +6444,17 @@ def _write_html(results, all_urls, compare_forebet, high_only,
         else:
             fb_badge_html = ""
 
+        # Draw-risk cap is surfaced in the card, not just buried in reasoning.
+        _draw_risk_badge = ""
+        if r.get("_draw_risk_capped"):
+            _pd_raw = r.get("_p_draw")
+            _pd_txt = f"{_pd_raw:.0%}" if isinstance(_pd_raw, (int, float)) else "high"
+            _draw_risk_badge = (
+                f'<div style="display:inline-block;margin:0 0 8px;padding:3px 10px;border-radius:999px;'
+                f'font-size:0.78rem;font-weight:700;background:rgba(234,179,8,0.12);color:#fde68a;">'
+                f'⚠ Draw risk: p_draw {_pd_txt} — confidence capped to {r["confidence"]}</div>'
+            )
+
         # Build ML-only picks table rows — ranked by probability like the
         # Forebet panel (all_picks arrives dv-sorted from synthesize()).
         _ml_picks_html = ""
@@ -6437,7 +6467,7 @@ def _write_html(results, all_urls, compare_forebet, high_only,
                 _res_s = _pick_result(p, r) if has_result_h else ""
                 _ml_picks_html += f'<tr><td>{p["market"]}</td><td>{p["pick"]}</td><td>{_mp_s}</td><td>{_dv_s}</td>{_res_s}</tr>\n'
 
-        rows.append(f"""<div class="card" data-match-id="{r.get('match_id', '')}" data-exp-home="{exp_home}" data-exp-away="{exp_away}" data-exp-total="{exp_total}" data-market="{r['market']}" data-pick="{r['pick']}" data-date="{r.get('date', '')}" data-time="{r.get('time', '')}" style="border-left: 4px solid {_c(r['confidence'])};">
+        rows.append(f"""<div class="card" data-match-id="{r.get('match_id', '')}" data-exp-home="{exp_home}" data-exp-away="{exp_away}" data-exp-total="{exp_total}" data-market="{r['market']}" data-pick="{r['pick']}" data-date="{r.get('date', '')}" data-time="{r.get('time', '')}" data-draw-risk="{1 if r.get('_draw_risk_capped') else 0}" data-p-draw="{r.get('_p_draw', '')}" style="border-left: 4px solid {_c(r['confidence'])};">
 <div class="card-header">
   <span class="teams">{r['home']} vs {r['away']}</span>
   <span class="conf-badge" style="background:{_c(r['confidence'])}">{_star(r['confidence'])} {r['confidence']}</span>
@@ -6445,6 +6475,7 @@ def _write_html(results, all_urls, compare_forebet, high_only,
 <div class="card-meta">{r.get('league', '')} &middot; {r.get('date', '')} {r.get('time', '')} &middot; <a href="{r['url']}">Forebet</a>{method_tag}</div>
 {league_perf_html}
 {fb_badge_html}
+{_draw_risk_badge}
 <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin:8px 0;font-size:0.82em;">
   <div style="background:#1e293b;border-radius:6px;padding:8px 10px;border-left:3px solid #60a5fa;">
     <div style="color:#94a3b8;font-size:0.75em;text-transform:uppercase;letter-spacing:0.05em;">Signal</div>

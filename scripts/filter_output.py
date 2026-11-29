@@ -16,10 +16,12 @@ Defaults to predictions/latest.html -> predictions/output.html.
 """
 import re
 import sys
+from html import unescape
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from report_paths import stamped_path
+from reserve_filter import is_reserve_fixture
 
 PRED_DIR = Path(__file__).resolve().parent.parent / "predictions"
 
@@ -76,7 +78,25 @@ def _o15(block):
     return int(m.group(1)) if m else None
 
 
+def _teams(block):
+    m = re.search(r'<span class="teams">(.*?)\s+vs\s+(.*?)</span>', block, re.S)
+    if not m:
+        return None, None
+    clean = lambda s: unescape(re.sub(r"<[^>]+>", "", s)).strip()
+    return clean(m.group(1)), clean(m.group(2))
+
+
+def _house_blocked(block):
+    """Drop cards the house rules forbid: reserves and draw-capped picks."""
+    if 'data-draw-risk="1"' in block or "Draw risk:" in block:
+        return True
+    home, away = _teams(block)
+    return bool(home and away and is_reserve_fixture(home, away))
+
+
 def _keep(block):
+    if _house_blocked(block):
+        return False
     if "Medium-High" not in block:
         return False
     if "Forebet agrees" not in block:
@@ -124,14 +144,15 @@ def main(src=None, dst=None):
     tail = html[script_idx:]
 
     import datetime
-    title = f"Predictions (Filtered: fav odds<2, Forebet agrees, League7d>50%, Medium-High, O1.5>=56%) — {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}"
+    title = f"Predictions (Filtered: fav odds<2, Forebet agrees, League7d>50%, Medium-High, O1.5>=56%, no draw-risk/reserve) — {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}"
     head = re.sub(r"<title>.*?</title>", f"<title>{title}</title>", head, count=1)
 
     banner = (
         f'<h1>Predictions Report (Filtered)</h1>\n'
         f'<p class="sub">Filtered output — {len(kept)} picks meeting criteria: '
         f'favorite odds (&lt;2.0), model agrees with Forebet, league 7d accuracy &gt;50%, '
-        f'Medium-High confidence, Forebet O1.5 &ge;56%. Generated from {src.name}.</p>\n'
+        f'Medium-High confidence, Forebet O1.5 &ge;56%, with draw-risk-capped '
+        f'and reserve/youth fixtures removed. Generated from {src.name}.</p>\n'
         f'<div class="stats"><div class="stat">Picks <span>{len(kept)}</span></div></div>\n'
     )
 

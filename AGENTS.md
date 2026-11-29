@@ -22,6 +22,7 @@ Supporting toolbox (stdlib, read-only on `history.db`):
 .venv/bin/python scripts/bettor.py research <slip.txt> --apply    # merge evidence → re-priced verdict
 .venv/bin/python scripts/bettor.py learn            # bias analysis + ML retrain
 .venv/bin/python scripts/audit_league_reliability.py [predictions/report.html]  # per-league diagnosis
+.venv/bin/python scripts/analyze_selections.py <selections.txt>       # settle pasted picks by real market + reserve gate
 ```
 House rules the agent follows: no bet without +EV (odds de-vigged), ignore
 samples < 25–30, Quarter-Kelly capped at 5%, scrap picks with red flags, never
@@ -370,6 +371,16 @@ rows are excluded from the measurement but not yet from ML training.
   marginal: a LightGBM walk-forward (Jul–Oct) showed −0.0072 log-loss; the
   production-model holdout (train <Sep 1, test ex-ante Sep–Oct) showed no
   measurable change.
+- **High draw probability caps 1X2 side confidence (Nov 2026).** On 10,371
+  resolved Home/Away picks, `p_draw >= 0.30` hits 39.2% (n=171) even when the
+  side has a clear margin, against 54.4% (n=7,627) when `p_draw < 0.28`.
+  The old rule only capped when the draw was within 10pts of the top pick;
+  `_cap_conf_for_draw_risk()` now also caps from 0.30 regardless of margin.
+  It changes ~75 historical rows (42.5% hit) and slightly improves the
+  publishable Medium-High buckets without losing any gate approval. The card
+  view prints a `⚠ Draw risk` badge and `data-draw-risk="1"`; both
+  `scripts/filter_output.py` and `scripts/filter_output2.py` drop those cards,
+  plus reserve/youth fixtures, instead of re-promoting them.
 - Known open items: `O/U Over 4.5` hits 17.2% against an 18.4% base; 1H Draw
   is at base rate but has only 86 scored half-time rows to judge from.
 
@@ -557,6 +568,7 @@ Cron (scheduled by pr)     → Runs auto_retrain() after 18h
 | `scripts/audit_reliability.py` | Rebuilds the ledger (stamp odds → measure → gate → write JSON) |
 | `league_stats.py` | Exact competition + market reliability; base-relative grades used by `predict.py`, `pipeline.py` and `scripts/bettor.py` |
 | `scripts/audit_league_reliability.py` | Per-warning diagnosis: pooled cause, exact stats and correction → `reports/unreliable_league_audit.md` |
+| `scripts/analyze_selections.py` | Parse/settle a pasted `pr` selection list by stored market, with reserve gate and history validation |
 | `scripts/validate_gate.py` | Walk-forward validation of the gate (fit on the past, score on unseen matches) |
 | `scripts/test_regressions.py` | Offline regression tests — odds parser, prefetch ordering, Wilson math, exact-league reliability |
 | `pipeline.py` | Seven-step analyzer behind `pr --analysis pipeline` |
