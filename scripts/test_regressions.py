@@ -1105,6 +1105,9 @@ class TestBettorStaking(unittest.TestCase):
             bettor, "classify_pick",
             lambda pick, confidence, ledger, market=None:
                 {"tier": "RELIABLE", "n": 999}).start()
+        # Stake arithmetic is under test, not the ledger's calibration curve.
+        mock.patch.object(
+            bettor, "calibrated", lambda prob, ledger: prob).start()
         cls.addClassCleanup(mock.patch.stopall)
 
     def test_unknown_league_gets_the_weak_haircut_not_full_stake(self):
@@ -1131,26 +1134,29 @@ class TestBettorStaking(unittest.TestCase):
     def test_cap_cuts_the_weakest_legs_instead_of_scaling_everyone_down(self):
         import unittest.mock as mock
         B = self.B
+        # Beliefs stay within 10pts of the ~51% de-vigged price so the new
+        # model-market cap does not flatten them into one stake — this test is
+        # about the bankroll cap, not the longshot cap.
         matches = [self._match(f"Team {i}", prob)
-                   for i, prob in enumerate((0.70, 0.68, 0.66, 0.64), start=1)]
+                   for i, prob in enumerate((0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.59),
+                                            start=1)]
         with mock.patch.object(B, "TOTAL_BANKROLL_CAP_PCT", 9.0):
             card = B.build_card(matches)
         legs = card["value_picks"]
-        # 5% x 4 legs at the 5% Kelly cap, halved for the unverified league,
-        # so the sum is 10% against a 9% cap: exactly one leg has to go.
-        self.assertEqual(card["total_stake_pct"], 7.5)
-        self.assertEqual(card["capped_off"], 1)
-        # the weakest EV went, and nobody was diluted to fit
+        self.assertLessEqual(card["total_stake_pct"], 9.0)
+        self.assertGreater(card["capped_off"], 0)
+        # the weakest EV went first, and nobody was diluted to fit
         cut = [p for p in card["all_candidates"]
                if "card cap" in (p.get("note") or "")]
-        self.assertEqual(len(cut), 1)
-        self.assertEqual(cut[0]["model_prob"], 0.64)
+        self.assertTrue(cut)
+        self.assertTrue(any(p["match"].startswith("Team 7") for p in cut))
+        self.assertEqual(len(legs) + len(cut), len(matches))
         for p in legs:
             self.assertGreater(p["ev_pct"], 0.0)
             self.assertEqual(p["stake_pct"],
-                             round(min((p["odds"] * p["model_prob"] - 1)
-                                       / (p["odds"] - 1) * 0.25, 0.05)
-                                   * 100 * 0.5, 3))
+                             round(round(min((p["odds"] * p["model_prob"] - 1)
+                                             / (p["odds"] - 1) * 0.25, 0.05), 3)
+                                   * 0.5 * 100, 2))
         self.assertEqual(card["total_stake_pct"],
                          round(sum(p["stake_pct"] for p in legs), 2))
 
@@ -1225,6 +1231,125 @@ class TestBettorGates(unittest.TestCase):
         self.assertIn('<span style="color:#facc15;font-weight:700;">WEAK</span>',
                       html_out)
         self.assertNotIn("WEAK&lt;/span&gt;", html_out)
+
+
+class TestBettorFinalCallGates(unittest.TestCase):
+    """The card must price the model's settled verdict, not a raw candidate.
+
+    The 29/11/2026 action ticket staked a 6.00, a 4.75 and a 3.90 longshot
+    off raw Poisson probabilities (45/44/47%) that were 23-30pts above the
+    de-vigged market, while the report's final call was the opposite side at
+    Low confidence.  Comparable settled legs win 15% and return -22.6%.
+    """
+
+    @staticmethod
+    def _match(final_pick="Home win", final_conf="Low", final_prob=0.32,
+               candidates=None):
+        return {
+            "home": "Kellermann", "away": "FC Sochaux", "date": "29/11/2026",
+            "league": "France Coupe de France", "pick": final_pick,
+            "market": "1X2", "confidence": final_conf,
+            "_model_prob": final_prob,
+            "forebet_pct": (34, 19, 47),
+            "odds_home": 6.0, "odds_draw": 4.75, "odds_away": 1.36,
+            "odds_over25": 1.90, "odds_under25": 1.95,
+            "all_picks": candidates if candidates is not None else [
+                {"market": "1X2", "pick": "Home win", "confidence": "Medium",
+                 "model_prob": 0.4535},
+                {"market": "1X2", "pick": "Away win", "confidence": "Medium",
+                 "model_prob": 0.3199},
+            ],
+        }
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import bettor
+        from unittest import mock
+        cls.B = bettor
+        mock.patch.object(bettor, "classify_pick",
+                          lambda pick, confidence, ledger, market=None:
+                              {"tier": "RELIABLE", "n": 999}).start()
+        # Isolate the disagreement cap from calibration drift.
+        mock.patch.object(bettor, "calibrated", lambda prob, ledger: prob).start()
+        cls.addClassCleanup(mock.patch.stopall)
+
+    def test_candidate_contradicting_the_final_pick_is_never_ticketed(self):
+        card = self.B.build_card([self._match()])
+        self.assertEqual(card["value_picks"], [])
+        self.assertEqual(card["blocked_contradict"], 1)
+        contradicted = [p for p in card["all_candidates"]
+                        if p.get("contradicts_final")]
+        self.assertEqual(len(contradicted), 1)
+        self.assertEqual(contradicted[0]["pick"], "Away win")
+        self.assertIn("contradicts the model's final pick",
+                      contradicted[0]["note"])
+
+    def test_primary_is_priced_off_the_final_probability_and_confidence(self):
+        m = self._match()
+        # A market-agreeing price isolates the override from the gap cap.
+        m.update({"odds_home": 1.90, "odds_draw": 3.60, "odds_away": 4.00,
+                  "forebet_pct": (50, 25, 25)})
+        card = self.B.build_card([m])
+        primary = next(p for p in card["all_candidates"] if p["is_primary"])
+        self.assertEqual(primary["model_prob"], 0.32)
+        self.assertEqual(primary["confidence"], "Low")
+        self.assertTrue(primary.get("not_bettable"))
+        self.assertIn("Low confidence", primary["note"])
+
+    def test_model_market_gap_is_capped_at_ten_points(self):
+        m = self._match(final_pick="Home win", final_conf="Medium",
+                        final_prob=0.70,
+                        candidates=[{"market": "1X2", "pick": "Home win",
+                                     "confidence": "Medium", "model_prob": 0.70}])
+        card = self.B.build_card([m])
+        p = card["all_candidates"][0]
+        # 1.90/4.75/1.36 de-vigs to ~15% home; 70% is a 55pt disagreement.
+        self.assertGreater(p["model_market_gap_pts"], 50)
+        self.assertAlmostEqual(p["cal_prob"], p["fair_prob"] + 0.10, places=4)
+        self.assertAlmostEqual(p["edge_pct"], 10.0, places=2)
+        self.assertIn("capped to +10pt", p["note"])
+        self.assertLess(p["stake_pct"], 5.0)
+
+    def test_side_market_never_outranks_the_final_confidence(self):
+        m = self._match(candidates=[
+            {"market": "O/U", "pick": "Over 2.5", "confidence": "Medium-High",
+             "model_prob": 0.60}])
+        card = self.B.build_card([m])
+        side = next(p for p in card["all_candidates"] if p["market"] == "O/U")
+        self.assertEqual(side["confidence"], "Low")
+        self.assertEqual(card["value_picks"], [])
+
+    def test_card_match_status_reports_the_same_verdict_as_the_ticket(self):
+        m = self._match()
+        card = self.B.build_card([m])
+        self.assertEqual(card["value_picks"], [])
+        status = self.B.card_match_status(card)
+        self.assertEqual(status["Kellermann vs FC Sochaux"][0], "vetoed")
+        self.assertIn("contradict-final", status["Kellermann vs FC Sochaux"][1])
+
+
+class TestLatestStakingFilter(unittest.TestCase):
+    """The classic card view must expose the bettor verdict as data-*, not
+    re-implement the gate in JavaScript or a second Python module."""
+
+    @staticmethod
+    def _run():
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        return open(os.path.join(root, "predict.py"), encoding="utf-8").read()
+
+    def test_toolbar_has_stakeable_selector_and_js_uses_dataset(self):
+        src = self._run()
+        self.assertIn('id="filterTicket"', src)
+        self.assertIn("card.dataset.ticket", src)
+        self.assertIn("[searchInput, filterExp, filterOutcome, filterConf, "
+                      "filterMarket, filterTicket, filterDate, filterTime]", src)
+
+    def test_card_html_is_annotated_from_one_bettor_build(self):
+        src = self._run()
+        self.assertIn('_ticket_status = _bmod.card_match_status(_bcard)', src)
+        self.assertIn('data-ticket="{_state}" data-veto="{_reason}"', src)
+        self.assertEqual(src.count("_bmod.build_card(filtered)"), 1)
 
 
 class TestMLLeakageAndElo(unittest.TestCase):

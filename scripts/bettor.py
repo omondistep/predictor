@@ -170,6 +170,14 @@ DUST_STAKE_PCT = 0.5
 # calibrated edge keeps the card out of marginal, unprofitable territory.
 MIN_EDGE_PTS = 2.0
 
+# A model probability sitting far above the de-vigged market is model error,
+# not edge.  On odds-valid settled rows a +20pt model-vs-market gap sees the
+# model off +20.6pt while the book is off -1.0pt; on longshots (fair <=25%)
+# the model says 34.5% and 12.7% actually land.  Cap the belief used for EV,
+# edge and stake at the de-vigged price plus this gap, so a 6.00 longshot can
+# no longer quote +147% EV off a raw Poisson probability.
+MAX_MODEL_MARKET_GAP_PTS = 10.0
+
 # Confidence floor: never bet below this level.  Low = 29.4% realised across
 # 13,165 matches — not bettable.
 MIN_CONFIDENCE_FOR_BET = "Medium"
@@ -658,6 +666,7 @@ def build_card(matches):
     blocked_not_reliable = 0
     blocked_below_edge = 0
     blocked_low_conf = 0
+    blocked_contradict = 0
 
     for m in matches:
         league = _clean_league(m.get("league", "?"))
@@ -692,6 +701,10 @@ def build_card(matches):
             if len(present) >= 1:
                 fair[mkt] = _devig(present)
 
+        final_market = m.get("market")
+        final_pick = m.get("pick")
+        final_conf = m.get("confidence")
+        final_prob = m.get("_model_prob")
         candidates = m.get("all_picks") or []
         for c in candidates:
             mkt = c.get("market")
@@ -701,12 +714,31 @@ def build_card(matches):
             if not mkt or not pick or prob is None:
                 continue
 
+            is_primary = (mkt == final_market and pick == final_pick)
+            if is_primary:
+                # The candidate list carries the per-model probabilities and
+                # confidence labels that feed synthesis.  The model's *final*
+                # call is the one that survived the blend, draw-risk caps and
+                # disagreement vetoes — price that belief, not the raw Poisson
+                # number sitting underneath it.
+                if isinstance(final_prob, (int, float)) and 0 < final_prob < 1:
+                    prob = final_prob
+                if final_conf in CONF_RANK:
+                    conf = final_conf
+            elif (final_conf in CONF_RANK and conf in CONF_RANK
+                  and CONF_RANK[conf] < CONF_RANK[final_conf]):
+                # A side market may still be bet, but never more confidently
+                # than the model's settled verdict on the same fixture.
+                conf = final_conf
+
             entry = {
                 "league": league, "match": label, "date": m.get("date", ""),
                 "market": mkt, "pick": pick, "confidence": conf,
                 "model_prob": round(prob, 4),
-                "is_primary": (m.get("pick") == pick and m.get("market") == mkt),
+                "is_primary": is_primary,
             }
+            if final_market == mkt and final_pick and pick != final_pick:
+                entry["contradicts_final"] = f"{final_market}:{final_pick}"
 
             if mkt in NO_ODDS_MARKETS:
                 entry["note"] = "no bookmaker odds in feed"
@@ -732,23 +764,34 @@ def build_card(matches):
             fprob = (fair.get(mkt) or {}).get(pick)
             fair_p = fprob if fprob else 1.0 / bp
 
-            # ── Calibrate the model probability before pricing ──
-            # Raw model_prob is overconfident (stated 53.3% vs realised 49.4%).
-            # Multiply by the ledger's bucket-specific calibration factor so EV
-            # and edge reflect what history says to expect, not what the model
-            # wishes were true. Kelly stake still uses raw model_prob — the
-            # stake sizing is a risk decision based on the model's stated belief,
-            # while EV tells you whether there's real value.
+            # ── Calibrate, then cap disagreement with the market ──
+            # Calibration removes the ensemble's measured overconfidence.  The
+            # cap removes something calibration cannot: a raw Poisson belief
+            # 30 points above a de-vigged price.  History says that gap is the
+            # model's error, so neither EV, edge nor stake may count it.
             cal_prob = calibrated(prob, ledger) or prob
+            gap_pts = (cal_prob - fair_p) * 100.0
+            gap_capped = gap_pts > MAX_MODEL_MARKET_GAP_PTS
+            if gap_capped:
+                cap = fair_p + MAX_MODEL_MARKET_GAP_PTS / 100.0
+                cal_prob = min(cal_prob, cap)
+                prob = min(prob, cap)
+            entry["model_prob"] = round(prob, 4)
             entry["cal_prob"] = round(cal_prob, 4)
+            entry["model_market_gap_pts"] = round(gap_pts, 1)
 
             ev = cal_prob * bp - 1
             edge = cal_prob - fair_p
             rel, grade = _rel_factor(acc, league, mkt)
             stake = _stake(bp, prob, 0.25, 0.05) * rel
-            note = ""
+            notes = []
+            if gap_capped:
+                notes.append(
+                    f"model-market gap +{gap_pts:.0f}pt capped to "
+                    f"+{MAX_MODEL_MARKET_GAP_PTS:.0f}pt")
             if bp >= 4.0:
-                note = "LONGSHOT"
+                notes.append("LONGSHOT")
+            note = " · ".join(notes)
             entry.update({
                 "odds": bp, "fair_prob": round(fair_p, 4),
                 "edge_pct": round(edge * 100, 2),
@@ -771,6 +814,12 @@ def build_card(matches):
             if reserve:
                 blocked.append("reserve/second team — not bettable")
                 blocked_reserve += 1
+            if e.get("contradicts_final"):
+                blocked.append(
+                    f"contradicts the model's final pick "
+                    f"({e['contradicts_final']}) — the model cannot believe "
+                    "both sides of the same market — not bettable")
+                blocked_contradict += 1
             if cl["tier"] != TIER_RELIABLE and cl["tier"] != TIER_WATCH:
                 blocked.append(
                     f"not RELIABLE by picks gate ({cl['tier']}, "
@@ -840,7 +889,44 @@ def build_card(matches):
             "blocked_reserve": blocked_reserve, "blocked_held": blocked_held,
             "blocked_not_reliable": blocked_not_reliable,
             "blocked_below_edge": blocked_below_edge,
-            "blocked_low_conf": blocked_low_conf}
+            "blocked_low_conf": blocked_low_conf,
+            "blocked_contradict": blocked_contradict}
+
+
+def card_match_status(card):
+    """Per-fixture staking status for the classic card view.
+
+    The bettor card already reduces every candidate to one bettable leg per
+    match (or a reason none survived).  Return that verdict keyed by the same
+    ``home vs away`` label used in ``build_card`` so predict.py can annotate
+    its cards without recomputing any of the gate logic.
+    """
+    reasons_by_match = {}
+    for p in card.get("all_candidates", []):
+        label = p.get("match")
+        if not label:
+            continue
+        notes = p.get("note") or ""
+        reasons = reasons_by_match.setdefault(label, [])
+        if p.get("contradicts_final"):
+            reasons.append("contradict-final")
+        if "reserve/second team" in notes:
+            reasons.append("reserve")
+        if "HELD by picks gate" in notes:
+            reasons.append("held")
+        if "capped to +" in notes:
+            reasons.append("gap-capped")
+        if "LONGSHOT" in notes:
+            reasons.append("longshot")
+        if "below Medium floor" in notes or "Low confidence" in notes:
+            reasons.append("low-conf")
+        if "below 2pt minimum" in notes:
+            reasons.append("below-edge")
+    status = {label: ("vetoed", ",".join(dict.fromkeys(reasons)) or "gated")
+              for label, reasons in reasons_by_match.items()}
+    for p in card.get("value_picks", []):
+        status[p["match"]] = ("ticket", "ticket")
+    return status
 
 
 def cmd_card(args):
@@ -859,7 +945,8 @@ def cmd_card(args):
                "blocked_held": card.get("blocked_held"),
                "blocked_not_reliable": card.get("blocked_not_reliable"),
                "blocked_below_edge": card.get("blocked_below_edge"),
-               "blocked_low_conf": card.get("blocked_low_conf")}
+               "blocked_low_conf": card.get("blocked_low_conf"),
+               "blocked_contradict": card.get("blocked_contradict")}
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return
 
@@ -877,9 +964,11 @@ def cmd_card(args):
         bnr = card.get("blocked_not_reliable", 0)
         bbe = card.get("blocked_below_edge", 0)
         blc = card.get("blocked_low_conf", 0)
-        if br or bh or bnr or bbe or blc:
+        bc = card.get("blocked_contradict", 0)
+        if br or bh or bnr or bbe or blc or bc:
             print(f"  Gates blocked: {br} reserve · {bh} HELD · {bnr} not-RELIABLE · "
-                  f"{bbe} below {MIN_EDGE_PTS:.0f}pt edge · {blc} Low confidence")
+                  f"{bbe} below {MIN_EDGE_PTS:.0f}pt edge · {blc} Low confidence · "
+                  f"{bc} contradict final pick")
     else:
         hdr = f"{'LEAGUE':<24}{'MATCH':<26}{'MARKET/PICK':<22}{'EV%':>6}{'EDGE%':>7}{'ODDS':>6}{'STAKE%':>7} {'NOTE'}"
         print("\n" + hdr)
@@ -901,8 +990,10 @@ def cmd_card(args):
                  if card.get("dropped_dust") else "")
               + (f" | {card.get('blocked_not_reliable', 0)} not-RELIABLE · "
                  f"{card.get('blocked_below_edge', 0)} below-edge · "
-                 f"{card.get('blocked_low_conf', 0)} low-conf blocked"
-                 if (card.get('blocked_not_reliable') or card.get('blocked_below_edge') or card.get('blocked_low_conf'))
+                 f"{card.get('blocked_low_conf', 0)} low-conf · "
+                 f"{card.get('blocked_contradict', 0)} contradict-final blocked"
+                 if (card.get('blocked_not_reliable') or card.get('blocked_below_edge')
+                     or card.get('blocked_low_conf') or card.get('blocked_contradict'))
                  else ""))
     if args.all:
         passed = {id(p) for p in value}
@@ -1950,9 +2041,12 @@ def render_card_html(card, title_suffix="", title="Bettor's Card"):
             dust_note = (f" &middot; {card['dropped_dust']} dust leg(s) "
                          f"(&lt;{DUST_STAKE_PCT:g}%) left unbet")
         gate_note = ""
-        if card.get("blocked_reserve") or card.get("blocked_held"):
+        if (card.get("blocked_reserve") or card.get("blocked_held")
+                or card.get("blocked_contradict")):
             gate_note = (f" &middot; {card.get('blocked_reserve', 0)} reserve / "
-                         f"{card.get('blocked_held', 0)} HELD leg(s) excluded")
+                         f"{card.get('blocked_held', 0)} HELD / "
+                         f"{card.get('blocked_contradict', 0)} contradict-final "
+                         "leg(s) excluded")
         ticket_html = (
             f'<div style="background:#052e16;border:1px solid #22c55e;border-radius:8px;'
             f'padding:12px 14px;margin:0 0 16px;">'
@@ -1966,12 +2060,14 @@ def render_card_html(card, title_suffix="", title="Bettor's Card"):
             f'{cap_note}</div>')
     else:
         blocked_txt = ""
-        if card.get("blocked_reserve") or card.get("blocked_held"):
+        if (card.get("blocked_reserve") or card.get("blocked_held")
+                or card.get("blocked_contradict")):
             blocked_txt = (
                 f'<p style="color:#94a3b8;font-size:0.85rem;margin:8px 0 0;">'
                 f'{card.get("blocked_held", 0)} leg(s) sat in a HELD picks-gate '
-                f'bucket and {card.get("blocked_reserve", 0)} on a reserve '
-                f'fixture — listed below, never bet.</p>')
+                f'bucket, {card.get("blocked_reserve", 0)} on a reserve '
+                f'fixture and {card.get("blocked_contradict", 0)} contradicted '
+                f'the model\'s final pick — listed below, never bet.</p>')
         ticket_html = (
             f'<div style="background:#1e293b;border:1px solid #ef4444;border-radius:8px;'
             f'padding:16px 20px;margin:0 0 16px;">'
@@ -2041,7 +2137,7 @@ def render_card_html(card, title_suffix="", title="Bettor's Card"):
 {ref_rows}
 </table>
 </details>
-<p class="sub" style="margin-top:16px;">Method: fair probs by proportional de-vig of bookmaker odds; edge = model_prob − fair_prob; EV = model_prob × odds − 1; stake = Quarter-Kelly, capped at 5% of bankroll, multiplied by league reliability in that market (STUD 1.0 / ok 1.0 / WEAK 0.5 / COLD 0.0). A league with no measured accuracy is treated as unproven, not as proven: unknown earns the same 0.5 as WEAK. No bet without stated edge. Two house gates keep the worst-priced legs off the ticket while leaving them listed below: reserve/second-team fixtures are never bet (the model's senior-team inputs do not describe who is playing), and a leg whose (selection, confidence) bucket is HELD by the picks gate is never bet — only RELIABLE/WATCH buckets are stakeable. The ticket keeps the single best +EV leg per match; legs priced at 0.0% (COLD leagues / negligible edge) are excluded, and a slate sum past 100% of bankroll has its lowest-EV legs cut rather than every stake scaled down — a card is allowed to be partial, never to over-bet.</p>
+<p class="sub" style="margin-top:16px;">Method: fair probs by proportional de-vig of bookmaker odds; edge = calibrated_prob − fair_prob; EV = calibrated_prob × odds − 1; stake = Quarter-Kelly on the capped belief, capped at 5% of bankroll, multiplied by league reliability in that market (STUD 1.0 / ok 1.0 / WEAK 0.5 / COLD 0.0). A league with no measured accuracy is treated as unproven, not as proven: unknown earns the same 0.5 as WEAK. No bet without stated edge. The primary leg is priced off the model's final probability and confidence, not the raw per-model candidate underneath; a candidate that contradicts the final pick in the same market is never bet. Any model belief more than {MAX_MODEL_MARKET_GAP_PTS:.0f}pts above the de-vigged market is capped there — history shows the gap is model error, not edge — and a side-market candidate is never labelled more confidently than the model's own verdict. House gates keep the worst legs off the ticket while leaving them listed below: reserve/second-team fixtures are never bet (the model's senior-team inputs do not describe who is playing), and a leg whose (selection, confidence) bucket is HELD by the picks gate is never bet — only RELIABLE/WATCH buckets are stakeable. The ticket keeps the single best +EV leg per match; legs priced at 0.0% (COLD leagues / negligible edge) are excluded, and a slate sum past {TOTAL_BANKROLL_CAP_PCT:.0f}% of bankroll has its lowest-EV legs cut rather than every stake scaled down — a card is allowed to be partial, never to over-bet.</p>
 </body>
 </html>
 """

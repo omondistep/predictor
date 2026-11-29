@@ -6645,6 +6645,12 @@ select {{ cursor:pointer; }}
   <option value="DC">DC</option>
   <option value="DNB">DNB</option>
 </select>
+<select id="filterTicket" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
+  <option value="">Stakeable: Any</option>
+  <option value="ticket">Action ticket only</option>
+  <option value="vetoed">Vetoed by staking gates</option>
+  <option value="no-quote">No priced candidate</option>
+</select>
 <select id="filterDate" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
   <option value="">Date: Any</option>
   {"".join(f'<option value="{d}">{d}</option>' for d in sorted(set(r.get("date", "") for r in filtered if r.get("date"))))}
@@ -6666,6 +6672,7 @@ const filterExp = document.getElementById('filterExpTotal');
 const filterOutcome = document.getElementById('filterOutcome');
 const filterConf = document.getElementById('filterConf');
 const filterMarket = document.getElementById('filterMarket');
+const filterTicket = document.getElementById('filterTicket');
 const filterDate = document.getElementById('filterDate');
 const filterTime = document.getElementById('filterTime');
 const matchCount = document.getElementById('matchCount');
@@ -6676,6 +6683,7 @@ function applyFilters() {{
   const outcome = filterOutcome.value;
   const conf = filterConf.value;
   const market = filterMarket.value;
+  const ticket = filterTicket.value;
   const date = filterDate.value;
   const timeSlot = filterTime.value;
   let visible = 0;
@@ -6704,6 +6712,10 @@ function applyFilters() {{
     if (show && market) {{
       if (card.dataset.market !== market) show = false;
     }}
+    // Staking-gate filter (set by bettor.py, not recomputed in the browser)
+    if (show && ticket) {{
+      if ((card.dataset.ticket || 'no-quote') !== ticket) show = false;
+    }}
     // Date filter
     if (show && date) {{
       if (card.dataset.date !== date) show = false;
@@ -6727,7 +6739,7 @@ function applyFilters() {{
   if (matchCount) matchCount.textContent = visible + ' / ' + cards.length;
 }}
 
-[searchInput, filterExp, filterOutcome, filterConf, filterMarket, filterDate, filterTime].forEach(el => {{
+[searchInput, filterExp, filterOutcome, filterConf, filterMarket, filterTicket, filterDate, filterTime].forEach(el => {{
   if (el) el.addEventListener(el.tagName === 'INPUT' ? 'input' : 'change', applyFilters);
 }});
 </script>
@@ -6772,21 +6784,14 @@ function applyFilters() {{
     # fresh file each run; the previous one simply stays on disk); a single-link
     # run already wrote predictions/<Team>_<timestamp>.html above and must not
     # clobber latest_<timestamp>.html, which holds the multi-link run.
-    card_path = None
-    if _primary:
-        if _save_to:
-            card_path = _save_to
-        else:
-            card_path = stamped_path(pred_dir / "latest.html")
-            card_path.write_text(html)
-            log(f"Card report: {card_path.resolve()}")
-
-    # ── Bettor's card report (the agent's staking card) ──
-    # Same math as `bettor.py card <json>`: de-vigged edge, EV%, Quarter-Kelly
-    # stakes scaled by league reliability — written on every run alongside the
-    # card view, not only behind --all-reports.
+    # ── Bettor's card gates, computed once and shared with the card view ──
+    # The staking math (de-vig, calibration, gap cap, reliability, confidence,
+    # reserve and final-pick vetoes) lives only in bettor.py.  The classic card
+    # view gets a read-only per-match verdict so you can filter to the legs the
+    # ticket would actually stake without a second implementation of the rules.
     bettor_path = None
     _bcard = None
+    _ticket_status = {}
     if _primary:
         try:
             import importlib.util as _ilu
@@ -6795,12 +6800,44 @@ function applyFilters() {{
             _bmod = _ilu.module_from_spec(_bspec)
             _bspec.loader.exec_module(_bmod)
             _bcard = _bmod.build_card(filtered)
+            _ticket_status = _bmod.card_match_status(_bcard)
             bettor_path = stamped_path(pred_dir / "bettor.html")
             bettor_path.write_text(_bmod.render_card_html(_bcard))
             log(f"Bettor's card report: {bettor_path.resolve()} "
                 f"({len(_bcard['value_picks'])} +EV picks)")
         except Exception as _be:
             log(f"Bettor card report skipped: {_be}")
+
+    card_path = None
+    if _primary:
+        # Annotate each card with the staking verdict.  Only the outer div's
+        # data-* are touched, so the gate text stays exactly as bettor.py
+        # wrote it and every fixture stays in the reference view.
+        _html_parts = html.split("<div class=\"card\" data-match-id=")
+        if len(_html_parts) > 1:
+            _by_id = {str(_r.get("match_id", "")): _r for _r in filtered
+                      if _r.get("match_id")}
+            _patched = [_html_parts[0]]
+            for _index, _part in enumerate(_html_parts[1:]):
+                _mid = _part.split('"', 1)[0]
+                _row = _by_id.get(_mid)
+                if _row is None and _index < len(filtered):
+                    _row = filtered[_index]
+                if _row is not None:
+                    _label = f"{_row['home']} vs {_row['away']}"
+                    _state, _reason = _ticket_status.get(
+                        _label, ("no-quote", "no priced candidate"))
+                else:
+                    _state, _reason = ("no-quote", "no priced candidate")
+                _attrs = (f' data-ticket="{_state}" data-veto="{_reason}">')
+                _patched.append(_part.replace(">", _attrs, 1) if ">" in _part else _part)
+            html = "<div class=\"card\" data-match-id=".join(_patched)
+        if _save_to:
+            card_path = _save_to
+        else:
+            card_path = stamped_path(pred_dir / "latest.html")
+            card_path.write_text(html)
+            log(f"Card report: {card_path.resolve()}")
 
     def _print_bettor_line():
         if bettor_path and _bcard:
