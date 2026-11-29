@@ -5,7 +5,7 @@ Keeps cards that satisfy the "filtered output" criteria derived from the
 successful betslip analysis:
 
   - Medium-High confidence
-  - Forebet agrees with our 1X2 pick
+  - Forebet agrees with both Poisson and ML on 1X2 (all three agree)
   - League 7d accuracy > 50%
   - Primary pick is a favourite (odds < 2.0)
   - Forebet O1.5 >= 56% (best-effort, when parseable)

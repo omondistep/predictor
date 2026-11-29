@@ -1185,9 +1185,10 @@ def _model_market_strengths(market: str, min_samples: int = 10) -> dict:
     """Per-model per-market historical accuracy for the two models shown in the
     Best-alt comparison — FB (Forebet-based) and ML (ML-only).
 
-    Uses the dedicated model_market_accuracy table first (exact model picks),
-    falling back to calibration_log.forebet_correct (FB) and ml_league_accuracy
-    (ML) proxies until the table accumulates enough samples.
+    Uses clean model_market_accuracy rows first (exact model picks), falling
+    back to calibration_log.forebet_correct (FB) and ml_league_accuracy (ML)
+    proxies until the table accumulates enough samples. Pre-2026-11-29 rows
+    are excluded because they recorded the weakest pick in each market.
 
     Returns dict:
         fb_acc, ml_acc  (fractional accuracy, or None when insufficient data)
@@ -1195,7 +1196,7 @@ def _model_market_strengths(market: str, min_samples: int = 10) -> dict:
         fb_w, ml_w      (normalized blend weights for combining probabilities)
     """
     import datetime
-    from database import get_db, get_model_market_accuracy
+    from database import get_db
     prior = 0.50
     K = 30  # credibility pseudo-count: acc_eff = acc*(n/(n+K)) + prior*(1 - n/(n+K))
     result = {"fb_acc": None, "ml_acc": None, "fb_n": 0, "ml_n": 0,
@@ -1205,13 +1206,25 @@ def _model_market_strengths(market: str, min_samples: int = 10) -> dict:
     fb_n = ml_n = 0
 
     # ── Exact per-model tracking (FB model pick vs ML model pick) ──
-    exact = get_model_market_accuracy(model=None, market=market)
-    for k, v in exact.items():
-        if v["total"] >= min_samples:
-            if k.startswith("fb|"):
-                fb_acc, fb_n = v["accuracy"], v["total"]
-            elif k.startswith("ml|"):
-                ml_acc, ml_n = v["accuracy"], v["total"]
+    # Rows written before 2026-11-29 recorded the LAST (weakest) candidate in
+    # each market, not the model's best pick.  They are a corrupted cache, not
+    # evidence, so fall back to the proxy ledgers until clean rows accumulate.
+    try:
+        conn = get_db()
+        exact = conn.execute(
+            "SELECT model, total, correct FROM model_market_accuracy "
+            "WHERE market = ? AND last_updated >= '2026-11-29' AND total >= ?",
+            (market, min_samples),
+        ).fetchall()
+        conn.close()
+        for row in exact:
+            acc = row["correct"] / row["total"] if row["total"] else None
+            if row["model"] == "fb" and acc is not None:
+                fb_acc, fb_n = acc, row["total"]
+            elif row["model"] == "ml" and acc is not None:
+                ml_acc, ml_n = acc, row["total"]
+    except Exception:
+        pass
 
     # ── Fallbacks until exact data is available ──
     if fb_acc is None:
@@ -5584,6 +5597,155 @@ def log(msg, end="\n"):
     print(msg, end=end, file=sys.stderr, flush=True)
 
 
+def _selection_coverage(market: str, pick: str):
+    """Normalise a (market, pick) into (dimension, covered scoreline outcomes).
+
+    Result markets cover full-time W/D/L keys, O/U covers integer goal totals
+    and BTTS covers Y/N.  A different dimension is independent, not a rival
+    forecast: `1X2: Home win` and `O/U: Under 2.5` can both happen.  Only two
+    selections on the *same* dimension with disjoint coverage conflict.
+    """
+    market = (market or "").upper()
+    if market in ("1X2", "DC", "DNB"):
+        mapping = {
+            "1X2": {"Home win": {"H"}, "Draw": {"D"}, "Away win": {"A"}},
+            "DC": {"1X": {"H", "D"}, "X2": {"A", "D"}, "12": {"H", "A"}},
+            "DNB": {"Home": {"H"}, "Away": {"A"}},
+        }[market]
+        return "result", set(mapping.get(pick, ()))
+    if market == "O/U":
+        try:
+            line = float(str(pick).split()[-1])
+        except (ValueError, IndexError):
+            return "goals", set()
+        totals = set(range(0, 13))
+        if "Over" in str(pick):
+            return "goals", {n for n in totals if n > line}
+        if "Under" in str(pick):
+            return "goals", {n for n in totals if n < line}
+        return "goals", set()
+    if market == "BTTS":
+        return "btts", ({"Y"} if pick == "Yes" else {"N"} if pick == "No" else set())
+    if market == "1H":
+        return "ht", ({"Home win", "Draw", "Away win"}
+                      if pick in ("Home win", "Draw", "Away win") else set())
+    return "unknown", set()
+
+
+def _selections_conflict(market_a: str, pick_a: str, market_b: str, pick_b: str) -> bool:
+    """True only when two picks make rival claims on the same dimension."""
+    dim_a, cov_a = _selection_coverage(market_a, pick_a)
+    dim_b, cov_b = _selection_coverage(market_b, pick_b)
+    if dim_a == "unknown" or dim_a != dim_b:
+        return False
+    return bool(cov_a and cov_b and not (cov_a & cov_b))
+
+
+def _best_pick_by_market(picks) -> dict:
+    """Map market → strongest pick. Candidates arrive sorted best-first."""
+    best = {}
+    for p in picks or []:
+        market = p.get("market")
+        if market and market not in best:
+            best[market] = p
+    return best
+
+
+def _model_comparison_badge(r: dict, color_fn) -> str:
+    """Render the FB-vs-ML card badge, comparing picks on the same market.
+
+    The old badge compared two primary picks even when they lived in different
+    markets, so `1X2: Home win` vs `DC: 1X` was printed as a disagreement.
+    """
+    ml = r.get("_ml_analysis")
+    if not ml or not r.get("pick"):
+        return ""
+    same = _best_pick_by_market(ml.get("all_picks")).get(r.get("market"))
+    if same is None and ml.get("market") and ml.get("pick"):
+        same = {"market": ml["market"], "pick": ml["pick"],
+                "confidence": ml.get("confidence")}
+    our_label = f'{r["market"]}: {r["pick"]}'
+    base = 'margin:8px 0;padding:6px 10px;border-radius:6px;font-size:0.82em;font-weight:600;'
+    if same is None:
+        return (f'<div style="{base}background:rgba(148,163,184,0.10);color:#94a3b8;">'
+                f'— No comparable ML pick in {r["market"]}</div>')
+    if same.get("pick") == r["pick"]:
+        return (f'<div style="{base}background:rgba(34,197,94,0.12);color:#86efac;">'
+                f'✓ Models agree: <span style="color:{color_fn(r.get("confidence"))}">{our_label}</span></div>')
+    ml_label = f'{same["market"]}: {same["pick"]}'
+    if _selections_conflict(r["market"], r["pick"], same["market"], same["pick"]):
+        return (f'<div style="{base}background:rgba(234,179,8,0.12);color:#fde68a;">'
+                f'⚠ Models conflict: <span style="color:{color_fn(r.get("confidence"))}">{our_label}</span>'
+                f' vs <span style="color:{color_fn(same.get("confidence"))}">{ml_label}</span></div>')
+    return (f'<div style="{base}background:rgba(148,163,184,0.10);color:#cbd5e1;">'
+            f'✓ Models compatible: <span style="color:{color_fn(r.get("confidence"))}">{our_label}</span>'
+            f' · ML {ml_label}</div>')
+
+
+_1X2_SHORT = {"H": "Home", "D": "Draw", "A": "Away"}
+_1X2_CODE = {"H": "1", "D": "X", "A": "2"}
+
+
+def _top_1x2_code(home, draw, away):
+    """Return H/D/A for the highest of three 1X2 probabilities."""
+    values = (home, draw, away)
+    if any(v is None for v in values):
+        return None
+    try:
+        top = max(values)
+    except TypeError:
+        return None
+    return "H" if top == home else "D" if top == draw else "A"
+
+
+def _three_way_1x2(r):
+    """Poisson / ML / Forebet 1X2 picks on the same three-outcome scale.
+
+    `models_agree` is Poisson == ML; `all_agree` additionally requires Forebet.
+    Missing components stay None so the UI can say "—" instead of inventing a
+    consensus from two sources.
+    """
+    poisson = _top_1x2_code(*(r.get("_poisson_probs") or (None, None, None))[:3])
+    ml_row = r.get("_ml") or {}
+    ml = _top_1x2_code(ml_row.get("ml_prob_home"), ml_row.get("ml_prob_draw"),
+                       ml_row.get("ml_prob_away"))
+    fb = {"1": "H", "X": "D", "2": "A"}.get(r.get("forebet"))
+    return {
+        "poisson": poisson,
+        "ml": ml,
+        "fb": fb,
+        "models_agree": poisson is not None and poisson == ml,
+        "all_agree": poisson is not None and poisson == ml == fb,
+    }
+
+
+def _three_way_1x2_text(r) -> str:
+    """Inline HTML for the 1X2 agreement segment of the card banner.
+
+    "Forebet agrees" is only printed when Poisson and ML agree with it too, and
+    the model agreement is stated explicitly beside it. When the models agree
+    but Forebet differs, that is its own clearly-labelled state.
+    """
+    t = _three_way_1x2(r)
+    if t["fb"] is None:
+        return ""
+    code = f'({r["forebet"]})'
+    if t["all_agree"]:
+        label = _1X2_SHORT[t["fb"]]
+        model_code = _1X2_CODE[t["fb"]]
+        return (f'<span style="color:#86efac;">🤝 Forebet agrees: {label} {code}</span>'
+                f'<span style="color:#93c5fd;"> · Models agree: {label} ({model_code})</span>')
+    if t["models_agree"]:
+        label = _1X2_SHORT[t["poisson"]]
+        model_code = _1X2_CODE[t["poisson"]]
+        return (f'<span style="color:#93c5fd;">🤝 Models agree: {label} ({model_code})</span>'
+                f'<span style="color:#fde68a;"> · Forebet differs: '
+                f'{_1X2_SHORT[t["fb"]]} {code}</span>')
+    parts = [f'Forebet: {_1X2_SHORT[t["fb"]]} {code}',
+             f'Poisson: {_1X2_SHORT.get(t["poisson"], "—")}',
+             f'ML: {_1X2_SHORT.get(t["ml"], "—")}']
+    return f'<span style="color:#cbd5e1;">{" · ".join(parts)}</span>'
+
 def _fb_1x2_comparison(r):
     """Compare our 1X2 pick against Forebet's 1X2 prediction.
 
@@ -6168,10 +6330,9 @@ def _write_html(results, all_urls, compare_forebet, high_only,
         if _consensus_consistent_with_best(r):
             scr += 0.02
             sigs.append("consensus pick consistent with best-combined")
-        _, _, fb_agrees = _fb_1x2_comparison(r)
-        if fb_agrees:
+        if _three_way_1x2(r)["all_agree"]:
             scr += 0.03
-            sigs.append("Forebet 1X2 agrees")
+            sigs.append("All three 1X2 models agree")
         if (r.get("kelly_stake") or 0) > 0:
             scr += 0.02
             sigs.append("positive Kelly value")
@@ -6393,18 +6554,9 @@ def _write_html(results, all_urls, compare_forebet, high_only,
         exp_away = f"{ea:.2f}" if ea is not None else ""
         exp_total = f"{eh + ea:.2f}" if eh is not None and ea is not None else ""
         
-        # Model comparison badge
-        _ml = r.get("_ml_analysis")
-        if _ml and _ml.get("pick") and r.get("pick"):
-            _agree = (_ml["pick"] == r["pick"] and _ml.get("market") == r.get("market"))
-            if _agree:
-                _compare_badge = '<div style="margin:8px 0;padding:6px 10px;border-radius:6px;font-size:0.82em;font-weight:600;background:rgba(34,197,94,0.12);color:#86efac;">✓ Models agree</div>'
-            else:
-                _compare_badge = (f'<div style="margin:8px 0;padding:6px 10px;border-radius:6px;font-size:0.82em;font-weight:600;background:rgba(234,179,8,0.12);color:#fde68a;">'
-                                 f'⚠ Models disagree: <span style="color:{_c(r["confidence"])}">{r["market"]}: {r["pick"]}</span>'
-                                 f' vs <span style="color:{_c(_ml["confidence"])}">{_ml["market"]}: {_ml["pick"]}</span></div>')
-        else:
-            _compare_badge = ""
+        # Model comparison badge — compare like with like, not primary picks
+        # from unrelated markets (see _model_comparison_badge).
+        _compare_badge = _model_comparison_badge(r, _c)
 
         # Disagreement veto badge: both ML panel + Forebet opposed the pick
         if r.get("_disagree_vetoed"):
@@ -6412,37 +6564,41 @@ def _write_html(results, all_urls, compare_forebet, high_only,
         else:
             _veto_badge = ""
 
-        # Build league recent performance HTML badge
+        # Combined summary banner — league form and 1X2 source agreement in one
+        # line, so "🔥 League (7d) ... 🤝 Forebet agrees ... Models agree ..."
+        # reads as a single status strip rather than three separate pills.
+        _banner_bits = []
         _lr = r.get("league_recent", {})
         if _lr and _lr.get("overall", {}).get("total", 0) > 0:
             _rating = _lr.get("rating", "unknown")
             _lr_icon = {"hot": "🔥", "warm": "~", "cold": "❄"}.get(_rating, "?")
-            _lr_bg = {"hot": "rgba(34,197,94,0.15);color:#86efac",
-                      "warm": "rgba(234,179,8,0.15);color:#fde68a",
-                      "cold": "rgba(239,68,68,0.12);color:#fca5a5"}.get(_rating, "rgba(148,163,184,0.15);color:#94a3b8")
+            _lr_color = {"hot": "#86efac", "warm": "#fde68a",
+                         "cold": "#fca5a5"}.get(_rating, "#cbd5e1")
             _ov = _lr["overall"]
-            _mk_parts = "".join(f" | {mk} {mv['pct']:.0f}%({mv['correct']}/{mv['total']})" for mk, mv in _lr.get("markets", {}).items())
-            league_perf_html = f'<div style="padding:4px 10px;border-radius:4px;font-size:0.78rem;margin-bottom:8px;display:inline-block;font-weight:600;background:{_lr_bg};">{_lr_icon} League (7d): <strong>{_ov["pct"]:.0f}%</strong> ({_ov["correct"]}/{_ov["total"]}){_mk_parts}</div>'
-        else:
-            league_perf_html = ""
-
-        # Forebet 1X2 agreement badge
-        _our_l, _fb_l, _fb_agrees = _fb_1x2_comparison(r)
-        if _fb_l is not None:
-            if _fb_agrees and _our_l:
-                fb_badge_html = (f'<div style="display:inline-block;margin:0 0 8px;padding:3px 10px;border-radius:999px;'
-                                 f'font-size:0.78rem;font-weight:700;background:rgba(34,197,94,0.15);color:#86efac;">'
-                                 f'🤝 Forebet agrees: {_our_l} ({r["forebet"]})</div>')
-            elif _our_l:
-                fb_badge_html = (f'<div style="display:inline-block;margin:0 0 8px;padding:3px 10px;border-radius:999px;'
-                                 f'font-size:0.78rem;font-weight:700;background:rgba(234,179,8,0.12);color:#fde68a;">'
-                                 f'Forebet: {_fb_l} ({r["forebet"]}) vs our {_our_l}</div>')
-            else:
-                fb_badge_html = (f'<div style="display:inline-block;margin:0 0 8px;padding:3px 10px;border-radius:999px;'
-                                 f'font-size:0.78rem;font-weight:600;background:rgba(148,163,184,0.15);color:#cbd5e1;">'
-                                 f'Forebet pick: {_fb_l} ({r["forebet"]})</div>')
-        else:
-            fb_badge_html = ""
+            _mk_parts = "".join(f" | {mk} {mv['pct']:.0f}%({mv['correct']}/{mv['total']})"
+                                for mk, mv in _lr.get("markets", {}).items())
+            _banner_bits.append(
+                f'<span style="color:{_lr_color};">{_lr_icon} League (7d): '
+                f'<strong>{_ov["pct"]:.0f}%</strong> ({_ov["correct"]}/{_ov["total"]})'
+                f'{_mk_parts}</span>')
+        # "Forebet agrees" here means all three sources; the model agreement is
+        # printed beside it (see _three_way_1x2_text).
+        _tw = _three_way_1x2(r)
+        _agree_text = _three_way_1x2_text(r)
+        _agree_state = ("all3" if _tw["all_agree"] else
+                        "models" if _tw["models_agree"] else
+                        "none" if _tw["fb"] else "unknown")
+        if _agree_text:
+            _banner_bits.append(_agree_text)
+        summary_banner_html = ""
+        if _banner_bits:
+            summary_banner_html = (
+                f'<div class="summary-banner" data-1x2-agreement="{_agree_state}" '
+                'style="display:flex;flex-wrap:wrap;gap:2px 12px;align-items:center;'
+                'padding:5px 10px;border-radius:6px;font-size:0.78rem;font-weight:600;'
+                'background:#1e293b;margin-bottom:8px;">'
+                + '<span style="color:#64748b;"> | </span>'.join(_banner_bits)
+                + '</div>')
 
         # Draw-risk cap is surfaced in the card, not just buried in reasoning.
         _draw_risk_badge = ""
@@ -6473,8 +6629,7 @@ def _write_html(results, all_urls, compare_forebet, high_only,
   <span class="conf-badge" style="background:{_c(r['confidence'])}">{_star(r['confidence'])} {r['confidence']}</span>
 </div>
 <div class="card-meta">{r.get('league', '')} &middot; {r.get('date', '')} {r.get('time', '')} &middot; <a href="{r['url']}">Forebet</a>{method_tag}</div>
-{league_perf_html}
-{fb_badge_html}
+{summary_banner_html}
 {_draw_risk_badge}
 <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin:8px 0;font-size:0.82em;">
   <div style="background:#1e293b;border-radius:6px;padding:8px 10px;border-left:3px solid #60a5fa;">
@@ -6604,7 +6759,7 @@ select {{ cursor:pointer; }}
 <div class="stats">
 <div class="stat">Total <span>{len(filtered)}</span></div>
 {"".join(f'<div class="stat" style="border-left:3px solid {_c(c)}">{c} <span style="color:{_c(c)}">{n}</span></div>' for c, n in conf_counts.items())}
-{f'<div class="stat">Forebet 1X2 agreement <span>{agreements}/{total_fb} ({100*agreements//total_fb if total_fb else 0}%)</span></div>' if compare_forebet and total_fb else ""}
+{f'<div class="stat">Our 1X2 = Forebet <span>{agreements}/{total_fb} ({100*agreements//total_fb if total_fb else 0}%)</span></div>' if compare_forebet and total_fb else ""}
 </div>
 {_banker_ticket(filtered)}
 
@@ -8099,10 +8254,14 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
 
                     # ── Per-market model strengths (FB model pick vs ML model pick)
                     # Drives the Best-alt weighting; records every market both models carry.
+                    # Candidates are sorted best-first, so a plain dict comprehension
+                    # kept the LAST (weakest) pick in each market. Keep the first.
                     from database import record_model_market_result
                     _ml_an = pred.get("_ml_analysis") or {}
-                    fb_picks = {p["market"]: p["pick"] for p in (pred.get("all_picks") or [])}
-                    ml_picks = {p["market"]: p["pick"] for p in (_ml_an.get("all_picks") or [])}
+                    fb_picks = {m: p["pick"]
+                                for m, p in _best_pick_by_market(pred.get("all_picks")).items()}
+                    ml_picks = {m: p["pick"]
+                                for m, p in _best_pick_by_market(_ml_an.get("all_picks")).items()}
                     for _mkt in sorted(set(fb_picks) & set(ml_picks)):
                         _fb_c = _pick_correct_for_result(_mkt, fb_picks[_mkt], actual_hg, actual_ag)
                         _ml_c = _pick_correct_for_result(_mkt, ml_picks[_mkt], actual_hg, actual_ag)
@@ -8562,14 +8721,18 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
         eh, ea = r.get("_exp_goals", (None, None))
         if eh is not None and ea is not None:
             pick_line += f" • \033[35mExp: {eh:.1f}-{ea:.1f}\033[0m"
-        _our_l, _fb_l, _fb_agrees = _fb_1x2_comparison(r)
-        if _fb_l is not None:
-            if _fb_agrees and _our_l:
-                pick_line += f" • \033[32mForebet: {_fb_l} ✓ (agree)\033[0m"
-            elif _our_l:
-                pick_line += f" • \033[33mForebet: {_fb_l} (ours: {_our_l}) ✗\033[0m"
+        _tw = _three_way_1x2(r)
+        if _tw["fb"]:
+            if _tw["all_agree"]:
+                pick_line += (f" • \033[32mForebet agrees — all three: "
+                              f"{_1X2_SHORT[_tw['fb']]} ✓\033[0m")
+            elif _tw["models_agree"]:
+                pick_line += (f" • \033[33mPoisson + ML: {_1X2_SHORT[_tw['poisson']]} · "
+                              f"Forebet: {_1X2_SHORT[_tw['fb']]} ✗\033[0m")
             else:
-                pick_line += f" • Forebet: {_fb_l}"
+                pick_line += (f" • Forebet: {_1X2_SHORT[_tw['fb']]} "
+                              f"(Poisson {_1X2_SHORT.get(_tw['poisson'], '—')}, "
+                              f"ML {_1X2_SHORT.get(_tw['ml'], '—')})")
         kelly_pct = r.get("kelly_stake", 0) * 100
         if kelly_pct > 0:
             pick_line += f" • Kelly: {kelly_pct:.1f}% ({_kelly_interpretation(kelly_pct)})"
@@ -9073,6 +9236,20 @@ Options:
         _pred_dir = Path(__file__).parent / "predictions"
         _src_card = _rr.latest_stamp(_pred_dir, "latest") or _pred_dir / "latest.html"
         _mod.main(src=_src_card, dst=_pred_dir / "output2.html")
+        return
+
+    # Handle "consensus" (or "agreement"): all three 1X2 sources agree, plus
+    # the tier where Poisson + ML agree and only Forebet differs.
+    if args.file and args.file.lower() in ("consensus", "agreement"):
+        import importlib.util as _ilu
+        import reliable_report as _rr
+        _spec = _ilu.spec_from_file_location("filter_agreement",
+                                            Path(__file__).parent / "scripts" / "filter_agreement.py")
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        _pred_dir = Path(__file__).parent / "predictions"
+        _src_card = _rr.latest_stamp(_pred_dir, "latest") or _pred_dir / "latest.html"
+        _mod.main(src=_src_card, dst=_pred_dir / "agreement.html")
         return
 
     # Auto-run calibration learning on prediction runs (analyze bias + check retrain)

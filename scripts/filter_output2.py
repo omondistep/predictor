@@ -3,7 +3,7 @@
 
 Keeps cards where:
   - League (7d) badge is GREEN (hot rating, >=65% accuracy)
-  - Forebet agrees with our 1X2 pick (🤝)
+  - Forebet agrees with both Poisson and ML on 1X2 (🤝, all three agree)
 
 Usage:
     python scripts/filter_output2.py [latest.html] [output.html]

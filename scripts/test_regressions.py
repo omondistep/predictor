@@ -227,6 +227,210 @@ class TestAnalysisContract(unittest.TestCase):
         self.assertTrue(callable(PL.run_pipeline))
 
 
+class TestModelComparisonBadge(unittest.TestCase):
+    """“Models disagree” must mean rival picks, not picks from other markets.
+
+    The card view used to compare the main primary pick with the ML panel's
+    primary pick even when they lived in different markets. On the 814-pick
+    slate that produced 699 disagreement badges; 692 were compatible or
+    independent selections (`1X2: Home win` vs `DC: 1X`, `1X2` vs `O/U`, …).
+    Only disjoint coverage on the same scoreline dimension is a conflict.
+    """
+
+    def test_compatible_selections_are_not_a_conflict(self):
+        from predict import _selections_conflict
+        cases = [
+            ("1X2", "Home win", "DC", "1X"),          # Home is inside 1X
+            ("1X2", "Away win", "DC", "X2"),
+            ("O/U", "Under 2.5", "O/U", "Under 3.5"), # nested lines
+            ("O/U", "Over 3.5", "O/U", "Over 2.5"),
+            ("1X2", "Home win", "O/U", "Under 2.5"),  # different dimensions
+            ("1H", "Draw", "1X2", "Away win"),        # half time vs full time
+        ]
+        for a, pa, b, pb in cases:
+            with self.subTest(a=a, pa=pa, b=b, pb=pb):
+                self.assertFalse(_selections_conflict(a, pa, b, pb))
+
+    def test_disjoint_same_dimension_picks_do_conflict(self):
+        from predict import _selections_conflict
+        cases = [
+            ("1X2", "Home win", "1X2", "Away win"),
+            ("1X2", "Away win", "1X2", "Draw"),
+            ("DNB", "Home", "DNB", "Away"),
+            ("BTTS", "Yes", "BTTS", "No"),
+            ("O/U", "Over 3.5", "O/U", "Under 2.5"),
+        ]
+        for a, pa, b, pb in cases:
+            with self.subTest(a=a, pa=pa, b=b, pb=pb):
+                self.assertTrue(_selections_conflict(a, pa, b, pb))
+
+    def test_best_pick_by_market_keeps_first_not_last(self):
+        from predict import _best_pick_by_market
+        picks = [
+            {"market": "1X2", "pick": "Home win", "decision_value": 0.9},
+            {"market": "O/U", "pick": "Under 2.5", "decision_value": 0.8},
+            {"market": "1X2", "pick": "Draw", "decision_value": 0.2},
+            {"market": "O/U", "pick": "Over 4.5", "decision_value": 0.1},
+        ]
+        best = _best_pick_by_market(picks)
+        self.assertEqual(best["1X2"]["pick"], "Home win")
+        self.assertEqual(best["O/U"]["pick"], "Under 2.5")
+
+    def test_badge_looks_in_the_primary_market_not_at_ml_primary(self):
+        from predict import _model_comparison_badge
+        color = lambda _: "#fff"
+        r = {
+            "market": "1X2", "pick": "Home win", "confidence": "High",
+            "_ml_analysis": {
+                "market": "DC", "pick": "1X", "confidence": "Medium",
+                "all_picks": [
+                    {"market": "1X2", "pick": "Home win", "confidence": "Medium"},
+                    {"market": "DC", "pick": "1X", "confidence": "Medium"},
+                ],
+            },
+        }
+        self.assertIn("✓ Models agree", _model_comparison_badge(r, color))
+        self.assertNotIn("disagree", _model_comparison_badge(r, color))
+
+    def test_badge_flags_only_a_real_same_market_conflict(self):
+        from predict import _model_comparison_badge
+        color = lambda _: "#fff"
+        base = {"market": "1X2", "pick": "Home win", "confidence": "High"}
+        conflict = dict(base, _ml_analysis={"all_picks": [
+            {"market": "1X2", "pick": "Away win", "confidence": "Low"}]})
+        self.assertIn("⚠ Models conflict", _model_comparison_badge(conflict, color))
+        nested_ou = {"market": "O/U", "pick": "Under 2.5", "confidence": "High",
+                     "_ml_analysis": {"all_picks": [
+                         {"market": "O/U", "pick": "Under 3.5", "confidence": "Medium"}]}}
+        self.assertIn("✓ Models compatible", _model_comparison_badge(nested_ou, color))
+        no_comparable = dict(base, _ml_analysis={"all_picks": [
+            {"market": "DC", "pick": "1X", "confidence": "Medium"}]})
+        self.assertIn("No comparable ML pick", _model_comparison_badge(no_comparable, color))
+
+    def test_source_records_best_per_market_not_last(self):
+        import inspect
+        import predict as P
+        src = inspect.getsource(P)
+        self.assertIn("for m, p in _best_pick_by_market(pred.get(\"all_picks\")).items()", src)
+        self.assertNotIn('fb_picks = {p["market"]: p["pick"] for p in (pred.get("all_picks") or [])}', src)
+
+    def test_corrupted_pre_fix_accuracy_rows_are_ignored(self):
+        import inspect
+        import predict as P
+        src = inspect.getsource(P._model_market_strengths)
+        self.assertIn("last_updated >= '2026-11-29'", src)
+        strengths = P._model_market_strengths("1X2")
+        self.assertTrue(0 < strengths["fb_w"] < 1)
+        self.assertAlmostEqual(strengths["fb_w"] + strengths["ml_w"], 1.0)
+
+
+class TestThreeWay1X2Indicator(unittest.TestCase):
+    """“Forebet agrees” is a three-way claim, and 2-vs-1 is its own state."""
+
+    def _row(self, poisson, ml, fb):
+        return {
+            "_poisson_probs": {"H": (0.6, 0.2, 0.2), "D": (0.2, 0.6, 0.2),
+                               "A": (0.2, 0.2, 0.6)}[poisson],
+            "_ml": {"ml_prob_home": 0.6 if ml == "H" else 0.2,
+                    "ml_prob_draw": 0.6 if ml == "D" else 0.2,
+                    "ml_prob_away": 0.6 if ml == "A" else 0.2},
+            "forebet": {"H": "1", "D": "X", "A": "2"}[fb],
+        }
+
+    def test_all_three_agree_names_both_forebet_and_models(self):
+        from predict import _three_way_1x2, _three_way_1x2_text
+        r = self._row("H", "H", "H")
+        state = _three_way_1x2(r)
+        self.assertTrue(state["models_agree"])
+        self.assertTrue(state["all_agree"])
+        text = _three_way_1x2_text(r)
+        self.assertIn("Forebet agrees: Home (1)", text)
+        self.assertIn("Models agree: Home (1)", text)
+        self.assertNotIn("differs", text)
+
+    def test_poisson_ml_agree_without_forebet_is_a_distinct_indicator(self):
+        from predict import _three_way_1x2, _three_way_1x2_text
+        r = self._row("A", "A", "H")
+        state = _three_way_1x2(r)
+        self.assertTrue(state["models_agree"])
+        self.assertFalse(state["all_agree"])
+        text = _three_way_1x2_text(r)
+        self.assertIn("Models agree: Away (2)", text)
+        self.assertIn("Forebet differs: Home (1)", text)
+        self.assertNotIn("Forebet agrees", text)
+
+    def test_forebet_agreeing_with_only_one_model_is_not_a_consensus(self):
+        from predict import _three_way_1x2, _three_way_1x2_text
+        r = self._row("H", "D", "H")
+        state = _three_way_1x2(r)
+        self.assertFalse(state["models_agree"])
+        self.assertFalse(state["all_agree"])
+        text = _three_way_1x2_text(r)
+        self.assertNotIn("Forebet agrees", text)
+        self.assertNotIn("Models agree", text)
+        self.assertIn("Poisson: Home", text)
+        self.assertIn("ML: Draw", text)
+
+    def test_missing_ml_does_not_invent_an_agreement(self):
+        from predict import _three_way_1x2
+        r = self._row("H", "H", "H")
+        r["_ml"] = None
+        state = _three_way_1x2(r)
+        self.assertIsNone(state["ml"])
+        self.assertFalse(state["models_agree"])
+        self.assertFalse(state["all_agree"])
+
+    def test_banker_signal_requires_all_three(self):
+        import inspect
+        import predict as P
+        src = inspect.getsource(P)
+        self.assertIn('if _three_way_1x2(r)["all_agree"]:', src)
+        self.assertIn('sigs.append("All three 1X2 models agree")', src)
+
+    def test_league_and_agreement_share_one_summary_banner(self):
+        import inspect
+        import predict as P
+        src = inspect.getsource(P._write_html)
+        self.assertIn("summary_banner_html", src)
+        self.assertNotIn("{league_perf_html}", src)
+        self.assertNotIn("{fb_badge_html}", src)
+        self.assertIn("_banner_bits.append(_agree_text)", src)
+        self.assertIn('data-1x2-agreement="{_agree_state}"', src)
+
+    def test_consensus_filter_keeps_both_agreement_tiers(self):
+        import tempfile
+        from pathlib import Path
+        from scripts.filter_agreement import _agreement_state, main
+
+        head = "<html><title>x</title><body>"
+        tail = "</body></html>"
+
+        def card(fid, state, blocked=False):
+            extra = ' data-draw-risk="1"' if blocked else ""
+            return (f'<div class="card" data-match-id="{fid}"{extra}>'
+                    f'<div class="summary-banner" data-1x2-agreement="{state}"></div></div>')
+
+        html = (head + card("1", "all3") + card("2", "models") +
+                card("3", "none") + card("4", "all3", blocked=True) + tail)
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "latest_test.html"
+            src.write_text(html)
+            dst = main(src=src, dst=Path(td) / "agreement.html")
+            out = dst.read_text()
+        self.assertEqual(_agreement_state(html), "all3")
+        self.assertEqual(_agreement_state(
+            '<div>Forebet agrees: Away (2) · Models agree: Away (2)</div>'), "all3")
+        self.assertEqual(_agreement_state(
+            '<div>Models agree: Away (2) · Forebet differs: Home (1)</div>'), "models")
+        self.assertIsNone(_agreement_state('<div>Forebet agrees: Away (2)</div>'))
+        self.assertIn('data-match-id="1"', out)
+        self.assertIn('data-match-id="2"', out)
+        self.assertNotIn('data-match-id="3"', out)
+        self.assertNotIn('data-match-id="4"', out)
+        self.assertIn("all three", out)
+        self.assertIn("Forebet differs", out)
+
+
 class TestMarketAwareScoring(unittest.TestCase):
     """A pick must be scored against the scoreline its market is decided by.
 

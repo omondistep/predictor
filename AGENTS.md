@@ -396,6 +396,7 @@ rows are excluded from the measurement but not yet from ML training.
 | `pr links/today.html` | Same thing — refetches the slate first if it was built on an earlier date |
 | `pr --today --days 30 --high-leagues` | Fetch a 30-day slate containing only leagues with measured 1X2 accuracy ≥70% over ≥30 resolved picks → `links/high_30d.html`. Tune with `--min-league-accuracy` / `--min-league-matches`; `--out` overrides the path. Daily auto-refresh of that file reuses the parameters in its header |
 | `pr --no-refresh <file>` | Predict a generated slate exactly as it sits on disk |
+| `pr consensus` / `pr agreement` | Filter the latest card view to 1X2 consensus picks: all three sources agree, or Poisson + ML agree while Forebet differs |
 | `pr --weekday` | Auto-fetch all Mon–Fri matches (this week if mid-week, next week if weekend) via Forebet's AJAX per day → `links/weekday.html` |
 | `pr --weekend` | Auto-fetch all Sat–Sun matches (coming weekend; next weekend on Sunday) the same way → `links/weekend.html` |
 | `pr --high-only <file>` | Only show High / Near Certain picks |
