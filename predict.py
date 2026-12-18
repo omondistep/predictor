@@ -3574,6 +3574,8 @@ def analyze_ml_only(data: dict, main_btts_yes: float = None,
         else:
             primary["confidence"] = "Low"
 
+    primary = _demote_unmeasured_primary(primary, candidates, reasoning)
+
     # ── Picks summary ──
     picks_summary = []
     for c in candidates[:5]:
@@ -3972,6 +3974,86 @@ def _apply_ml_side_override(primary: dict, candidates: list, reasoning: list,
     if _alt is not None:
         primary = _alt
         reasoning.append(f"⚠ 1X2 side set to ML ({_ml_side}): ML margin {abs(_mh - _ma):.0%}")
+    return primary
+
+
+_CONF_STEP_DOWN = {"Near Certain": "High", "High": "Medium-High",
+                   "Medium-High": "Medium", "Medium": "Low", "Low": "Low"}
+
+
+def _cap_conf_if_unmeasured(market: str, pick: str, conf: str) -> str:
+    """Step *conf* down until its ledger bucket is measurable, else Low.
+
+    The reliability gate only measures (market, pick, confidence) buckets
+    with >= min_samples resolved matches; a HELD bucket is one the pipeline
+    cannot vouch for. Confidence buckets are measured independently, so a
+    pick unmeasurable at Medium-High may still be measurable at Medium —
+    step down one label at a time and keep the highest measurable one.
+    With no ledger the confidence is returned unchanged (nothing is
+    measurable, but nothing is disproven either — callers that need a hard
+    gate should check the tier themselves).
+    """
+    try:
+        import reliable_report as _rr
+        ledger = _rr.load_ledger()
+    except Exception:
+        return conf
+    if not ledger:
+        return conf
+    cur = conf
+    while cur != "Low":
+        tier = _rr.classify_pick(pick, cur, ledger, market=market)["tier"]
+        if tier != _rr.TIER_HELD:
+            return cur
+        cur = _CONF_STEP_DOWN.get(cur, "Low")
+    return "Low"
+
+
+def _demote_unmeasured_primary(primary: dict, candidates: list,
+                               reasoning: list) -> dict:
+    """Prefer a measurable market over an unmeasurable one for the primary pick.
+
+    The reliability ledger only measures buckets with >= min_samples resolved
+    history; anything thinner is HELD — shown, never recommended. When
+    synthesis crowns a HELD candidate primary (e.g. a 1H pick whose
+    half-time buckets sit at n=18 while HT scores are still scarce), the
+    card's headline pick is one the pipeline itself cannot vouch for. If a
+    non-``_always_show`` candidate's bucket is measurable (RELIABLE or
+    WATCH), swap to the best-ranked measurable one and say so. With no
+    ledger, or when every candidate is equally unmeasured, the pick stands.
+    """
+    if primary.get("market") in (None, "—"):
+        return primary
+    try:
+        import reliable_report as _rr
+        ledger = _rr.load_ledger()
+    except Exception:
+        return primary
+    if not ledger:
+        return primary
+
+    def _tier(c):
+        return _rr.classify_pick(c.get("pick") or "", c.get("confidence") or "",
+                                 ledger, market=c.get("market"))["tier"]
+
+    if _tier(primary) != _rr.TIER_HELD:
+        return primary
+    # ``_always_show`` marks the auto-filled 1X2 completions in
+    # analyze_from_data — synthetic confidence, not synthesis output — so they
+    # are skipped when real candidates exist.  analyze_ml_only flags every
+    # candidate the same way (there it means "show in the report"), so fall
+    # back to the whole list rather than never demoting there.
+    pool = [c for c in candidates if not c.get("_always_show")] or candidates
+    for c in pool:
+        if c is primary:
+            continue
+        if _tier(c) != _rr.TIER_HELD:
+            reasoning.append(
+                f"⚠ Primary pick demoted: {primary.get('market')}: "
+                f"{primary.get('pick')} has no measured history (HELD); "
+                f"promoted {c.get('market')}: {c.get('pick')} "
+                f"({c.get('confidence')}) which the ledger can measure")
+            return c
     return primary
 
 
@@ -5073,6 +5155,12 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
             _h1_conf = "Medium"
     if _h1_conf in ("Near Certain", "High"):
         _h1_conf = "Medium-High"
+    # Quarantine while unmeasurable: with HT scores still scarce every 1H
+    # bucket is HELD in the reliability ledger, so a 1H candidate cannot be
+    # vouched for by history. Cap to Low — which keeps it out of the candidate
+    # list entirely — until the backfill gives the bucket >= min_samples.
+    # Once measurable, the normal thresholds apply again with no code change.
+    _h1_conf = _cap_conf_if_unmeasured("1H", _h1_pick_v, _h1_conf)
     if _h1_conf != "Low":
         add("1H", _h1_pick_v, _h1_conf,
             f"first-half model {_h1_prob:.0%} vs {_h1_second:.0%} "
@@ -5500,6 +5588,12 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
         method_parts.append("synthesis")
 
         # ── Dynamic market selection: boost/penalize by measured edge ──
+        _rr_ledger = None
+        try:
+            import reliable_report as _rrm
+            _rr_ledger = _rrm.load_ledger()
+        except Exception:
+            _rr_ledger = None
         for c in candidates:
             _acc = _league_mkt_acc.get(c["market"], {})
             if _acc.get("total", 0) >= 5:
@@ -5512,6 +5606,17 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
                 elif edge <= -5:
                     c["decision_value"] = dv - 0.03
                 c["league_mkt_edge"] = edge
+            # A HELD bucket has too little resolved history to be vouched for;
+            # rank it below measurable candidates so an unmeasurable pick
+            # cannot win synthesis on model confidence alone.
+            if _rr_ledger is not None:
+                _ct = _rrm.classify_pick(c.get("pick") or "",
+                                         c.get("confidence") or "",
+                                         _rr_ledger,
+                                         market=c.get("market"))["tier"]
+                if _ct == _rrm.TIER_HELD:
+                    c["decision_value"] = c.get("decision_value", 0) - 0.10
+                    c["unmeasured_bucket"] = True
         # Re-rank after boost
         non_show_temp = [c for c in candidates if not c.get('_always_show')]
         non_show_temp.sort(key=lambda c: c.get("decision_value", 0), reverse=True)
@@ -5553,6 +5658,7 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
                                    p_home, p_draw, p_away)
     primary = _apply_ml_side_override(primary, candidates, reasoning, add,
                                       _ml_from_ensemble)
+    primary = _demote_unmeasured_primary(primary, candidates, reasoning)
 
     # ── Disagreement veto (1X2) ──
     # When BOTH the ML-only panel and Forebet pick a different 1X2 direction,
@@ -8896,6 +9002,12 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
     # ── Always generate HTML ──
     # Single-link searches write a home-team-named report and must NOT clobber
     # latest_<timestamp>.html (which holds the multi-link run).
+    # ── Save terminal output as HTML if requested ──
+    if html_out:
+        _save_html_output(results, match_urls, compare_forebet, high_only, _pred_dir, args.out or "predictions/output.html")
+    
+    # Single-link searches write a home-team-named report and must NOT clobber
+    # latest_<timestamp>.html (which holds the multi-link run).
     if single_link and len(results) == 1:
         import webbrowser
         _r0 = results[0]
@@ -9948,6 +10060,123 @@ Options:
             )
     else:
         parser.print_help()
+
+
+def _save_html_output(results, match_urls, compare_forebet, high_only, pred_dir, html_out_path):
+    """Save terminal output as HTML summary file.
+
+    Generates an HTML file with key results and statistics from the prediction run.
+    The file is saved as output_<timestamp>.html in the predictions directory.
+    """
+    import datetime
+    from pathlib import Path
+    from reliable_report import load_ledger, classify_pick, TIER_RELIABLE, TIER_WATCH, TIER_HELD
+
+    now = datetime.datetime.now()
+    ts = now.strftime('%Y%m%d_%H%M%S')
+    output_file = pred_dir / f'output_{ts}.html'
+
+    # Load ledger for tier information
+    try:
+        ledger = load_ledger()
+    except Exception:
+        ledger = {}
+
+    # Calculate statistics
+    total = len(results)
+    if total == 0:
+        html_lines = [
+            '<!DOCTYPE html>',
+            '<html lang="en">',
+            '<head>',
+            '<meta charset="UTF-8">',
+            '<meta name="viewport" content="width=device-width, initial-scale=1.0">',
+            '<title>Prediction Output Summary</title>',
+            '<style>',
+            '* { margin:0; padding:0; box-sizing:border-box; }',
+            'body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#0f172a; color:#e2e8f0; padding:20px; }',
+            '.h1 { font-size:1.4rem; margin-bottom:4px; }',
+            '.sub { color:#94a3b8; font-size:0.85rem; margin-bottom:22px; max-width:62ch; line-height:1.5; }',
+            '.card { display:block; max-width:34rem; padding:16px 18px; border:1px solid #334155; border-left:4px solid #22c55e; border-radius:8px; text-decoration:none; color:inherit; background:#1e293b; }',
+            '.card:hover { border-color:#22c55e; }',
+            '.card b { display:block; font-size:1.05rem; margin-bottom:5px; color:#f1f5f9; }',
+            '.card span { color:#94a3b8; font-size:0.82rem; line-height:1.5; display:block; }',
+            'code { background:#1e293b; border:1px solid #334155; border-radius:4px; padding:1px 5px; font-size:0.85em; }',
+            '</style>',
+            '</head>',
+            '<body>',
+            '<h1>&#9917; Prediction Output Summary</h1>',
+            '<p class="sub">No results were generated from this run.</p>',
+            '</body>',
+            '</html>'
+        ]
+        output_file = Path(html_out_path)
+        output_file.write_text("\n".join(html_lines))
+        return
+
+    # Tier counts
+    reliable = 0
+    watch = 0
+    held = 0
+    correct = 0
+    incorrect = 0
+
+    for r in results:
+        tier = r.get('tier', 'Unknown')
+        if tier == 'RELIABLE':
+            reliable += 1
+        elif tier == 'WATCH':
+            watch += 1
+        elif tier == 'HELD':
+            held += 1
+
+        # Check if pick was correct
+        actual_hg = r.get('actual_home_goals')
+        actual_ag = r.get('actual_away_goals')
+        if actual_hg is not None and actual_ag is not None:
+            if r.get('correct_pick') is True:
+                correct += 1
+            elif r.get('correct_pick') is False:
+                incorrect += 1
+
+    accuracy_pct = f"{correct/total*100:.1f}%" if total > 0 else "N/A"
+
+    html_lines = [
+        '<!DOCTYPE html>',
+        '<html lang="en">',
+        '<head>',
+        '<meta charset="UTF-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1.0">',
+        '<title>Prediction Output Summary</title>',
+        '<style>',
+        '* { margin:0; padding:0; box-sizing:border-box; }',
+        'body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:#0f172a; color:#e2e8f0; padding:20px; }',
+        '.h1 { font-size:1.4rem; margin-bottom:4px; }',
+        '.sub { color:#94a3b8; font-size:0.85rem; margin-bottom:22px; max-width:62ch; line-height:1.5; }',
+        '.card { display:block; max-width:34rem; padding:16px 18px; border:1px solid #334155; border-left:4px solid #22c55e; border-radius:8px; text-decoration:none; color:inherit; background:#1e293b; }',
+        '.card:hover { border-color:#22c55e; }',
+        '.card b { display:block; font-size:1.05rem; margin-bottom:5px; color:#f1f5f9; }',
+        '.card span { color:#94a3b8; font-size:0.82rem; line-height:1.5; display:block; }',
+        'code { background:#1e293b; border:1px solid #334155; border-radius:4px; padding:1px 5px; font-size:0.85em; }',
+        '</style>',
+        '</head>',
+        '<body>',
+        '<h1>&#9917; Prediction Output Summary</h1>',
+        '<p class="sub">Run completed at ' + now.strftime('%Y-%m-%d %H:%M') + '</p>',
+        '<div class="card">',
+        '<b>Total matches:</b> ' + str(total) + '<br>',
+        '<b>RELIABLE picks:</b> ' + str(reliable) + '<br>',
+        '<b>WATCH picks:</b> ' + str(watch) + '<br>',
+        '<b>HELD picks:</b> ' + str(held) + '<br>',
+        '<b>Correct picks:</b> ' + str(correct) + '<br>',
+        '<b>Incorrect picks:</b> ' + str(incorrect) + '<br>',
+        '<b>Accuracy:</b> ' + accuracy_pct + '</div>',
+        '</body>',
+        '</html>'
+    ]
+
+    output_file = Path(html_out_path)
+    output_file.write_text("\n".join(html_lines))
 
 
 if __name__ == "__main__":

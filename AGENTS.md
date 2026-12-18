@@ -213,6 +213,12 @@ two ways: `pr results` collects them going forward, and
 `<span class="ht_scr">`) to fill history — resumable, ~3s/match, so run it in
 batches (`--limit`) rather than expecting one sitting.
 
+Because every `1H` bucket is HELD, `_demote_unmeasured_primary` in `predict.py`
+keeps a thin-market candidate (typically a 1H pick) from becoming the card's
+headline pick when a measurable (RELIABLE/WATCH) alternative exists — measured
+on the 18/12 slate, both fixtures where synthesis crowned a 1H primary lost,
+while the full-time outcome the tipster bet won.
+
 ### Reserve sides can never be RELIABLE
 
 `reserve_filter.py` is the single authority on whether a side is a B-team, and
@@ -412,9 +418,12 @@ Consequences already handled:
   numbers on 70.7% of training rows. `extract_features_from_db_row` now
   substitutes a neutral constant when validation fails, so no tree can split
   on a rejected price.
-- No report or tool quotes an EV/ROI from stored odds. `scripts/bettor.py`
-  refuses to price a market whose prices fail validation. Historical ROI on the
-  surviving subset ran to +145%, which is not a market, it is a bug.
+- No report or tool quotes an EV/ROI from *unvalidated* stored odds.
+  `scripts/bettor.py` refuses to price a market whose prices fail validation.
+  Historical ROI on the surviving subset ran to +145%, which is not a market,
+  it is a bug — part of that was `audit_reliability` never subtracting losing
+  stakes from `returns` (fixed; pooled RELIABLE priced ROI is now honestly
+  ≈ −4.6% on 3,652 validated-price picks, matching an independent backtest).
 
 **Forebet's own percentages are reliable** and remain a strong signal. They are
 unaffected by any of this.

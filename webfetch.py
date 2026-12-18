@@ -54,6 +54,12 @@ _CHALLENGE_MARKERS = (
     "enable javascript and cookies",
     "you have been blocked",
     "cf-error-details",
+    # Cloudflare rate-limit ban (HTTP 429 / Error 1015). Not a challenge —
+    # retrying through it extends the ban, so it must trip the same
+    # fail-fast/backoff path as an interstitial.
+    "you are being rate limited",
+    "error 1015",
+    "rate limit exceeded",
 )
 
 # Cloudflare also injects a /cdn-cgi/challenge-platform/scripts/precursor/main.js
@@ -293,7 +299,9 @@ def fetch_with_retry(url, timeout=25, max_attempts=5, session=None):
 
         code = getattr(r, "status_code", 0)
         body = getattr(r, "text", "") or ""
-        blocked = bool(body) and _looks_blocked(body)
+        # HTTP 429 is a rate-limit signal even when the body carries none of
+        # the marker strings — treat it as blocked so backoff engages.
+        blocked = code == 429 or (bool(body) and _looks_blocked(body))
 
         if code == 200 and not blocked:
             # A real pass clears any earlier global block state.

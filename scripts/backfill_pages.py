@@ -22,7 +22,13 @@ fresh odds at predict time anyway.
 
 Usage:
     .venv/bin/python scripts/backfill_pages.py --limit 200
-    .venv/bin/python scripts/backfill_pages.py --sleep 1.0   # full run, many hours
+    .venv/bin/python scripts/backfill_pages.py --limit 0   # full run, days at the default 300/hr budget
+
+Rate-limit safety: requests are capped by --max-per-hour (default 300, jittered)
+*and* the run aborts after --max-consecutive-errors fetch failures in a row —
+a Cloudflare 1015 ban looks like a wall of failures, and stopping is the only
+correct response. webfetch.py also treats HTTP 429 / "rate limited" bodies as
+blocks so fetch_with_retry backs off instead of retrying through the ban.
 """
 
 import argparse
@@ -40,7 +46,16 @@ def main():
     ap.add_argument("--limit", type=int, default=0,
                     help="max matches to process this run (0 = all)")
     ap.add_argument("--sleep", type=float, default=1.5,
-                    help="seconds between page fetches (be polite to Forebet)")
+                    help="minimum seconds between page fetches")
+    ap.add_argument("--max-per-hour", type=float, default=300.0,
+                    help="hard request budget per hour (jittered); 0 = unlimited. "
+                         "Forebet rate-limits by volume per IP — sustained "
+                         "slate runs measure ~30/min as the ceiling, so bulk "
+                         "backfills must stay well under it")
+    ap.add_argument("--max-consecutive-errors", type=int, default=8,
+                    help="abort after this many fetch failures in a row "
+                         "(a rate-limit ban looks like a run of failures; "
+                         "stop instead of hammering through it)")
     ap.add_argument("--db", default=str(REPO / "history.db"))
     args = ap.parse_args()
 
@@ -64,17 +79,30 @@ def main():
     if not rows:
         return
 
+    import random
     ht_got = odds_got = pages_empty = errors = 0
+    consec_err = 0
     t0 = time.time()
+    interval = (3600.0 / args.max_per_hour) if args.max_per_hour > 0 else 0.0
     for i, r in enumerate(rows, 1):
+        # Politeness gate: sleep the *longer* of --sleep and the jittered
+        # per-hour budget interval before each fetch.
+        wait = args.sleep
+        if interval > 0:
+            wait = max(wait, interval * random.uniform(0.7, 1.3))
+        if wait > 0:
+            time.sleep(wait)
         try:
             s = ForebetScraper(r["forebet_url"])
             # fetch() only downloads; run just the parsers we need —
             # _parse_score (HT pair), _parse_odds (1X2 + O/U 2.5 + BTTS).
             ok = s.fetch()
             if ok:
+                consec_err = 0
                 s._parse_score()
                 s._parse_odds()
+            else:
+                consec_err += 1
             d = s.data if ok else {}
 
             sets, vals = [], []
@@ -123,13 +151,19 @@ def main():
                 conn.commit()
         except Exception as e:
             errors += 1
+            consec_err += 1
             print(f"  [{i}] {r['home_team']} vs {r['away_team']}: {e}",
                   file=sys.stderr)
+        if consec_err >= args.max_consecutive_errors:
+            print(f"\nABORT: {consec_err} consecutive fetch failures — likely a "
+                  f"rate-limit ban. Stopping instead of hammering through it; "
+                  f"re-run later (the query resumes where this left off).",
+                  file=sys.stderr)
+            break
         if i % 50 == 0:
             rate = i / max(time.time() - t0, 1)
             print(f"  … {i}/{len(rows)}  ht={ht_got} odds={odds_got} "
                   f"empty={pages_empty} err={errors}  ({rate:.2f}/s)")
-        time.sleep(args.sleep)
 
     print(f"done: {ht_got} HT scores, {odds_got} odds triplets repaired, "
           f"{pages_empty} pages without parseable data, {errors} errors — "

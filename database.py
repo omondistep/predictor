@@ -354,6 +354,8 @@ _MIGRATIONS = [
     ("matches", "ml_prob_away", "REAL"),
     ("matches", "ml_prob_over", "REAL"),
     ("matches", "ml_prob_under", "REAL"),
+    ("matches", "ml_side", "TEXT"),
+    ("matches", "ml_margin", "REAL"),
     ("matches", "forebet_prob_home", "REAL"),
     ("matches", "forebet_prob_draw", "REAL"),
     ("matches", "forebet_prob_away", "REAL"),
@@ -506,8 +508,13 @@ def save_prediction(data: dict) -> int:
         "poisson_prob_home": None, "poisson_prob_draw": None, "poisson_prob_away": None,
         "ml_prob_home": None, "ml_prob_draw": None, "ml_prob_away": None,
         "ml_prob_over": None, "ml_prob_under": None,
+        "ml_side": None, "ml_margin": None,
         "forebet_prob_home": None, "forebet_prob_draw": None, "forebet_prob_away": None,
     }
+    mh, ma = data.get("ml_prob_home"), data.get("ml_prob_away")
+    if mh is not None and ma is not None:
+        data.setdefault("ml_side", "Home" if mh >= ma else "Away")
+        data.setdefault("ml_margin", abs(mh - ma))
     for k, v in defaults.items():
         data.setdefault(k, v)
     # Reuse the existing row id for the same Forebet URL so re-running a link
@@ -555,7 +562,7 @@ def save_prediction(data: dict) -> int:
             our_stake, our_market, method_used,
             poisson_prob_home, poisson_prob_draw, poisson_prob_away,
             ml_prob_home, ml_prob_draw, ml_prob_away,
-            ml_prob_over, ml_prob_under,
+            ml_prob_over, ml_prob_under, ml_side, ml_margin,
             forebet_prob_home, forebet_prob_draw, forebet_prob_away,
             ht_home_goals, ht_away_goals,
             home_injured_total, home_forwards_out, home_midfielders_out,
@@ -599,7 +606,7 @@ def save_prediction(data: dict) -> int:
             :our_stake, :our_market, :method_used,
             :poisson_prob_home, :poisson_prob_draw, :poisson_prob_away,
             :ml_prob_home, :ml_prob_draw, :ml_prob_away,
-            :ml_prob_over, :ml_prob_under,
+            :ml_prob_over, :ml_prob_under, :ml_side, :ml_margin,
             :forebet_prob_home, :forebet_prob_draw, :forebet_prob_away,
             :ht_home_goals, :ht_away_goals,
             :home_injured_total, :home_forwards_out, :home_midfielders_out,

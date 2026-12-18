@@ -890,6 +890,11 @@ def best_candidate(res: dict, ledger: Optional[dict],
             if not isinstance(stated, (int, float)) or isinstance(stated, bool):
                 stated = _match_prob(res, pick)
         verdict = classify_pick(pick, conf, ledger, market, res=res)
+        # 1H quarantine: while every half-time bucket is HELD (HT scores still
+        # scarce), a 1H candidate cannot be measured — it never gets a best
+        # bet. Once the backfill gives the bucket history this reactivates.
+        if market == "1H" and verdict["tier"] == TIER_HELD:
+            continue
         entry = {
             "market": market, "pick": pick, "confidence": conf,
             "stated_prob": stated if isinstance(stated, (int, float)) else None,
@@ -1157,6 +1162,10 @@ padding:6px 0;user-select:none}
 color:var(--dim);font-size:.75rem}
 .scroll{max-height:none;overflow:visible}
 .legend{display:flex;gap:16px;flex-wrap:wrap;font-size:.8rem;color:var(--dim);margin:10px 0}
+.filters{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px;align-items:center}
+.filters input,.filters select{padding:7px 10px;border-radius:6px;
+border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:.85rem;outline:none}
+.filters .count{color:var(--dim);font-size:.8rem;margin-left:auto}
 """
 
 
@@ -1265,6 +1274,12 @@ def render_html(rows: List[dict], ledger: Optional[dict], meta: Optional[dict] =
     A(f'<div class="card"><div class="k">Card hit rate</div>'
       f'<div class="v">{_pct(card_rate)}</div>'
       f'<div class="n">measured history{" vs " + _pct(card_base) + " base" if card_base else ""}</div></div>')
+    _proi = (ledger or {}).get("priced_roi") or {}
+    _proi_pct = _proi.get("roi_pct")
+    A(f'<div class="card"><div class="k">Priced ROI</div>'
+      f'<div class="v">{"—" if _proi_pct is None else f"{_proi_pct:+.1f}%"}</div>'
+      f'<div class="n">RELIABLE picks at validated odds'
+      f'{", vig included" if _proi_pct is not None else " — rebuild ledger"}</div></div>')
     mult = calib.get("global_multiplier")
     A(f'<div class="card"><div class="k">Calibration</div>'
       f'<div class="v">{_pct(calib.get("mean_realised"))}</div>'
@@ -1326,6 +1341,10 @@ def render_html(rows: List[dict], ledger: Optional[dict], meta: Optional[dict] =
           'is printed only where <code>odds_guard</code> accepted the price, and where nothing '
           'did, the best-bet column falls back to model lift over base rate and says so. Measured '
           '<i>hit rates</i> remain the only number the history itself supports.</div>')
+
+    # ── Filters (one bar covers recommended + watch + suppressed tables) ──
+    if rows:
+        A(_filter_bar(rows))
 
     # ── Reliable card ──
     A("<h2>Recommended card</h2>")
@@ -1453,13 +1472,134 @@ def render_html(rows: List[dict], ledger: Optional[dict], meta: Optional[dict] =
       f'{" &middot; source: " + e(str(src)) if src else ""}. '
       'Rebuild with <code>.venv/bin/python scripts/audit_reliability.py</code>.</div>')
 
+    if rows:
+        A(_PICKS_FILTER_JS)
+
     A("</div></body></html>")
     return "".join(parts)
 
 
+def _filter_bar(rows: List[dict]) -> str:
+    """The picks-report filter bar: one control set over every pick table."""
+    e = html.escape
+    leagues = sorted({str(r.get("league") or "") for r in rows if r.get("league")})
+    markets = sorted({str(r.get("market") or "") for r in rows if r.get("market")})
+    sel = ("padding:7px 10px;border-radius:6px;border:1px solid #334155;"
+           "background:#1e293b;color:#e2e8f0;font-size:.85rem;outline:none")
+
+    def _opts(values, blank):
+        return (f'<option value="">{blank}</option>'
+                + "".join(f'<option value="{e(v)}">{e(v)}</option>' for v in values))
+
+    return (
+        '<div class="filters">'
+        f'<input type="text" id="pkSearch" placeholder="Search teams…" '
+        f'style="flex:1;min-width:160px;max-width:280px;{sel}">'
+        f'<select id="pkTier" style="{sel}">{_opts(["RELIABLE", "WATCH", "HELD"], "Tier: Any")}</select>'
+        f'<select id="pkConf" style="{sel}">'
+        '<option value="">Confidence: Any</option>'
+        '<option value="high">High tier (Near Certain + High)</option>'
+        '<option value="mh">Medium-High tier and above</option>'
+        '<option value="med">Medium tier and above</option>'
+        '<option value="Low">Low only</option></select>'
+        f'<select id="pkMarket" style="{sel}">{_opts(markets, "Market: Any")}</select>'
+        f'<select id="pkSide" style="{sel}">'
+        '<option value="">Side: Any</option><option value="Home">Home</option>'
+        '<option value="Draw">Draw</option><option value="Away">Away</option>'
+        '<option value="Over">Over</option><option value="Under">Under</option>'
+        '<option value="Yes">Yes (BTTS)</option><option value="No">No (BTTS)</option></select>'
+        f'<select id="pkLeague" style="{sel}">{_opts(leagues, "League: Any")}</select>'
+        f'<select id="pkEdge" style="{sel}">'
+        '<option value="">Vs base: Any</option>'
+        '<option value="above">Beats base rate</option>'
+        '<option value="e5">Edge +5pts or more</option>'
+        '<option value="e10">Edge +10pts or more</option>'
+        '<option value="below">Below base rate</option></select>'
+        f'<select id="pkProb" style="{sel}">'
+        '<option value="">Model prob: Any</option>'
+        '<option value="40">≥ 40%</option><option value="50">≥ 50%</option>'
+        '<option value="60">≥ 60%</option><option value="70">≥ 70%</option></select>'
+        '<span class="count" id="pkCount"></span>'
+        '</div>'
+    )
+
+
+_PICKS_FILTER_JS = """<script>
+// One filter set over every .pick-row in the report (recommended, watch and
+// suppressed tables). Confidence is an ordinal rank — "Medium-High and above"
+// is a cutoff, not a text match; Near Certain+High group as the top tier.
+const PK_RANK = {'Near Certain': 0, 'High': 1, 'Medium-High': 2, 'Medium': 3, 'Low': 4, 'Unknown': 5};
+const PK_MAX = {'high': 1, 'mh': 2, 'med': 3};
+const pkRows = document.querySelectorAll('tr.pick-row');
+const pkTables = document.querySelectorAll('table.picks-table');
+const pkEls = {
+  q: document.getElementById('pkSearch'), tier: document.getElementById('pkTier'),
+  conf: document.getElementById('pkConf'), market: document.getElementById('pkMarket'),
+  side: document.getElementById('pkSide'), league: document.getElementById('pkLeague'),
+  edge: document.getElementById('pkEdge'), prob: document.getElementById('pkProb'),
+  count: document.getElementById('pkCount'),
+};
+function pkSideHit(p, sl) {
+  p = (p || '').toLowerCase(); sl = sl.toLowerCase();
+  return (sl === 'home' && (p.includes('home') || p === '1' || p === '1x' || p === '12')) ||
+         (sl === 'away' && (p.includes('away') || p === '2' || p === 'x2' || p === '12')) ||
+         (sl === 'draw' && (p.includes('draw') || p === 'x' || p === '1x' || p === 'x2')) ||
+         (sl === 'over' && p.startsWith('over')) ||
+         (sl === 'under' && p.startsWith('under')) ||
+         (sl === 'yes' && p === 'yes') ||
+         (sl === 'no' && p === 'no');
+}
+function pkApply() {
+  const q = (pkEls.q.value || '').toLowerCase().trim();
+  let visible = 0;
+  pkRows.forEach(tr => {
+    const d = tr.dataset;
+    let show = true;
+    if (q && !q.split(/\\s+/).every(w => tr.textContent.toLowerCase().includes(w))) show = false;
+    if (show && pkEls.tier.value && d.tier !== pkEls.tier.value) show = false;
+    if (show && pkEls.conf.value) {
+      const rank = PK_RANK[d.conf];
+      if (rank === undefined) show = false;
+      else if (pkEls.conf.value === 'Low') { if (rank !== 4) show = false; }
+      else if (rank > PK_MAX[pkEls.conf.value]) show = false;
+    }
+    if (show && pkEls.market.value && d.market !== pkEls.market.value) show = false;
+    if (show && pkEls.side.value) {
+      if (!pkSideHit(d.pick, pkEls.side.value) && !pkSideHit(d.bestPick, pkEls.side.value)) show = false;
+    }
+    if (show && pkEls.league.value && d.league !== pkEls.league.value) show = false;
+    if (show && pkEls.edge.value) {
+      const be = parseFloat(d.edge);
+      if (isNaN(be)) show = false;
+      else if (pkEls.edge.value === 'above' && !(d.aboveBase === '1')) show = false;
+      else if (pkEls.edge.value === 'below' && !(d.aboveBase === '0')) show = false;
+      else if (pkEls.edge.value === 'e5' && !(be >= 5)) show = false;
+      else if (pkEls.edge.value === 'e10' && !(be >= 10)) show = false;
+    }
+    if (show && pkEls.prob.value) {
+      const p = parseFloat(d.prob);
+      if (isNaN(p) || p < parseFloat(pkEls.prob.value)) show = false;
+    }
+    tr.style.display = show ? '' : 'none';
+    if (show) visible++;
+  });
+  // Hide a whole table (header included) when the filter emptied it.
+  pkTables.forEach(t => {
+    const any = t.querySelector('tr.pick-row:not([style*="none"])');
+    t.style.display = any ? '' : 'none';
+  });
+  if (pkEls.count) pkEls.count.textContent = visible + ' / ' + pkRows.length + ' shown';
+}
+Object.values(pkEls).forEach(el => {
+  if (el && el.tagName !== 'SPAN') el.addEventListener(el.tagName === 'INPUT' ? 'input' : 'change', pkApply);
+});
+pkApply();
+</script>"""
+
+
 def _table(rows: List[dict], compact: bool = False) -> str:
     e = html.escape
-    out = ["<table><tr><th>Match</th><th>League</th><th>Selection</th>",
+    out = ["<table class='picks-table'><tr><th>Match</th><th>League</th><th>Selection</th>",
            "<th title='Best selection on this fixture across every market the feed prices — tier first (RELIABLE over WATCH over HELD), then expected value within that tier, and only if the EV is positive; a fixture where nothing prices positive says \"no +EV selection\" instead. Not restricted to 1/X/2 — a BTTS or goal-line price can be the value even when the model leads with something else. Shown on suppressed rows too: a fixture whose primary is HELD can still carry a selection that clears the gate.'>Best bet</th>",
            "<th>Conf.</th><th>Model prob</th><th>Measured hit rate</th>",
            "<th>Base</th><th title='The historical edge of this BUCKET over its base rate. It is identical for every pick in the same bucket, so it says nothing about how good this particular match is — rank by model probability.'>Bucket edge</th><th>Tier</th>",
@@ -1499,8 +1639,24 @@ def _table(rows: List[dict], compact: bool = False) -> str:
             notes = ("<div class='tiny muted'>" + " &middot; ".join(bits) + "</div>"
                      if bits else "")
         ko = " ".join(x for x in (r.get("kickoff"), r.get("time")) if x)
+        # Filter-bar data attributes: every pick row across all three tables
+        # (recommended / watch / suppressed) carries them so one filter set
+        # covers the whole report.
+        _shown, _exp = r.get("shown_prob"), v.get("expected")
+        _above = "" if _shown is None or _exp is None else ("1" if _shown > _exp else "0")
+        _edge = "" if _shown is None or _exp is None else f"{(_shown - _exp) * 100:.1f}"
+        _prob = "" if _shown is None else f"{_shown * 100:.1f}"
+        _best_pick = (r.get("best") or {}).get("pick") or ""
+        attrs = (
+            f' class="pick-row" data-tier="{e(r["tier"])}"'
+            f' data-conf="{e(r["confidence"] or "")}"'
+            f' data-market="{e(r["market"] or "")}"'
+            f' data-league="{e(str(r.get("league") or ""))}"'
+            f' data-pick="{e(r["pick"] or "")}"'
+            f' data-best-pick="{e(_best_pick)}"'
+            f' data-above-base="{_above}" data-edge="{_edge}" data-prob="{_prob}"')
         out.append(
-            f"<tr><td><b>{e(r['home'])}</b> v {e(r['away'])}"
+            f"<tr{attrs}><td><b>{e(r['home'])}</b> v {e(r['away'])}"
             + (f"<div class='tiny muted'>{e(ko)}</div>" if ko else "") + "</td>"
             f"<td class='tiny muted'>{e(str(r['league']))}</td>"
             f"<td><b>{e(r['pick'])}</b><div class='tiny muted'>{e(r['market'])}</div></td>"
@@ -1772,6 +1928,8 @@ tr:hover td { background:#16233a; }
 .sub2 { color:#94a3b8; font-size:.82rem; margin:0 0 10px; }
 .warn { color:#f87171; font-size:.74rem; font-weight:400; margin-top:3px; }
 .filtered { color:#64748b; font-size:.78rem; margin-top:14px; }
+.acca { background:#111c2e; border:1px solid #1e293b; border-left:3px solid #facc15; border-radius:8px; padding:12px 16px; font-size:.86rem; margin-top:14px; color:#cbd5e1; }
+.acca b { color:#e2e8f0; }
 .prob { font-variant-numeric:tabular-nums; }
 .conf { display:inline-block; padding:2px 8px; border-radius:4px; font-size:.72rem; font-weight:600; color:#fff; }
 .c-mh { background:#eab308; } .c-m { background:#f97316; } .c-h { background:#3b82f6; }
@@ -1874,6 +2032,25 @@ def write_slip(rows: List[dict], out_path: Path, stamp: bool = True,
     if priced_legs:
         parts.append('<h2 class="slip-h">Priced legs &mdash; odds passed validation</h2>')
         parts.append(_leg_table(priced_legs, 1))
+        if len(priced_legs) >= 2:
+            # Accumulator view: product of prices and of model probabilities.
+            # Legs on one slate are not strictly independent (shared slate
+            # conditions, correlated leagues), so the combined EV is an
+            # approximation and is labelled as such.
+            comb_odds = 1.0
+            comb_prob = 1.0
+            for r in priced_legs:
+                b = r["best"]
+                if b.get("odds"):
+                    comb_odds *= b["odds"]
+                if b.get("shown_prob") is not None:
+                    comb_prob *= b["shown_prob"]
+            comb_ev = (comb_prob * comb_odds - 1.0) * 100
+            parts.append(
+                f'<p class="acca">Accumulator (all {len(priced_legs)} priced legs): '
+                f'combined odds <b>{comb_odds:.2f}</b>, combined model probability '
+                f'<b>{comb_prob:.1%}</b>, model EV <b>{comb_ev:+.1f}%</b> '
+                f'&mdash; approximate: legs are treated as independent.</p>')
     if unpriced_legs:
         parts.append('<h2 class="slip-h">Unpriced consensus &mdash; EV cannot be verified</h2>')
         parts.append('<p class="sub2">These legs cleared the RELIABLE + confidence + lift '

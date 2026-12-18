@@ -607,14 +607,15 @@ def measure(conn: sqlite3.Connection, since_days: int = 0,
         totals[(market, pred)]["n"] += 1
         totals[(market, pred)]["hit"] += 1 if hit else 0
 
-        # ROI only from rows whose prices passed validation.
+        # ROI only from rows whose prices passed validation.  ``returns`` is
+        # net profit per 1.0 stake: +(price-1) on a win, -1 on a loss — the
+        # losing stake must be subtracted or roi reads as pure winnings.
         if r["odds_status"] == "ok":
             price = price_for(pred, r)
             if price and price > 1.01:
                 b["priced"] += 1
                 b["stakes"] += 1.0
-                if hit:
-                    b["returns"] += (price - 1.0)
+                b["returns"] += (price - 1.0) if hit else -1.0
 
         if pred in ("Home win", "Away win", "Draw", "Home", "Away",
                     "Over 2.5", "Under 2.5", "Yes", "No"):
@@ -645,6 +646,8 @@ def measure(conn: sqlite3.Connection, since_days: int = 0,
             "shrunk_rate": round(shrunk, 4),
             "edge_pts": round((shrunk - base) * 100, 2),
             "priced_n": b["priced"],
+            "priced_stakes": round(b["stakes"], 2),
+            "priced_returns": round(b["returns"], 2),
         }
         if b["priced"] >= 50:
             entry["roi"] = round(b["returns"] / b["stakes"] * 100, 2)
@@ -784,6 +787,8 @@ def build_gate(measured: dict, min_samples: int, min_edge_pts: float,
             "edge_pts": e["edge_pts"],
             "wilson_lower": round(wilson_lo, 4),
             "priced_n": e["priced_n"],
+            "priced_stakes": e.get("priced_stakes", 0),
+            "priced_returns": e.get("priced_returns", 0),
             "publish": bool(publishable),
             "reason": reason,
         }
@@ -921,6 +926,18 @@ def main():
 
     gate = build_gate(measured, args.min_samples, args.min_edge, args.min_hit)
 
+    # Pooled priced ROI across publishable buckets — the number a reader
+    # actually wants ("what would betting every RELIABLE pick have returned"),
+    # even though the per-bucket roi above stays flagged untrustworthy.
+    _stakes = _returns = 0.0
+    for _g in gate.values():
+        if _g["publish"]:
+            _stakes += _g.get("priced_stakes") or 0
+            _returns += _g.get("priced_returns") or 0
+    priced_roi = ({"stakes": round(_stakes, 1), "returns": round(_returns, 1),
+                   "roi_pct": round(_returns / _stakes * 100, 2)}
+                  if _stakes >= 50 else None)
+
     payload = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "history_days": args.days or None,
@@ -944,6 +961,7 @@ def main():
         "odds_integrity": odds_summary,
         "odds_favourite_agreement": round(odds_guard.favourite_agreement_rate(args.db)["rate"], 4),
         "calibration": calib,
+        "priced_roi": priced_roi,
         "gate": gate,
         "leagues": measured["leagues"],
         "totals": measured["totals"],
