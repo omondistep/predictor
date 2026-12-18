@@ -84,6 +84,14 @@ TIER_HELD = "HELD"
 # (up to +22pts), so a wide gap is disagreement to disclose, not value to sell.
 MODEL_MARKET_GAP_PTS = 10.0
 
+# Slip quality floor, measured on resolved RELIABLE history (34k matches):
+# Low-confidence RELIABLE picks hit 48.2% with -9.0% priced ROI — the weakest
+# published subgroup — and the thinnest measured-edge slice (<5pt) returned
+# -9.0% priced ROI while the 5-10pt slice was the only positive one (+0.5%).
+# The slip therefore requires Medium confidence or better and >=5pt lift.
+_SLIP_CONF_RANK = {"Near Certain": 4, "High": 3, "Medium-High": 2, "Medium": 1}
+SLIP_MIN_LIFT_PTS = 5.0
+
 _LEDGER_CACHE: Optional[dict] = None
 
 
@@ -1671,11 +1679,6 @@ are not recommended.</p>
   <code>&lt;Team&gt;_&lt;timestamp&gt;.html</code>).</span>
 </a>
 
-<a class="card" href="__BETTOR_HREF__" style="margin-top:12px;">
-  <b>__BETTOR__ &mdash; the staking card</b>
-  <span>De-vigged edge, EV% and Quarter-Kelly stakes scaled by league
-  reliability.</span>
-</a>
 
 <a class="card" href="__SLIP_HREF__" style="margin-top:12px;">
   <b>__SLIP__ &mdash; consensus slip</b>
@@ -1704,7 +1707,7 @@ def _latest_stamp(pred_dir: Path, base: str) -> Optional[Path]:
 def write_index(pred_dir: Path,
                 picks: Optional[Path] = None,
                 card: Optional[Path] = None,
-                bettor: Optional[Path] = None,
+                
                 slip: Optional[Path] = None) -> Path:
     """Point ``predictions/index.html`` at one coherent, completed run.
 
@@ -1720,7 +1723,6 @@ def write_index(pred_dir: Path,
     """
     picks_file = picks or _latest_stamp(pred_dir, "picks") or pred_dir / "picks.html"
     card_file = card or _latest_stamp(pred_dir, "latest") or pred_dir / "latest.html"
-    bettor_file = bettor or _latest_stamp(pred_dir, "bettor") or pred_dir / "bettor.html"
     slip_file = slip or _latest_stamp(pred_dir, "slip") or pred_dir / "slip.html"
 
     p = pred_dir / "index.html"
@@ -1728,15 +1730,12 @@ def write_index(pred_dir: Path,
         INDEX_HTML
         .replace("__PICKS_HREF__", picks_file.name)
         .replace("__CARD_HREF__", card_file.name)
-        .replace("__BETTOR_HREF__", bettor_file.name)
         .replace("__SLIP_HREF__", slip_file.name)
         .replace("__PICKS__", picks_file.name)
         .replace("__CARD__", card_file.name)
-        .replace("__BETTOR__", bettor_file.name)
         .replace("__SLIP__", slip_file.name)
         .replace("<code>picks.html</code>", f"<code>{picks_file.name}</code>")
         .replace("<code>latest.html</code>", f"<code>{card_file.name}</code>")
-        .replace("<code>bettor.html</code>", f"<code>{bettor_file.name}</code>")
         .replace("Generated from picks.html", f"Generated from {picks_file.name}")
     )
     p.write_text(html_out)
@@ -1767,7 +1766,12 @@ td { padding:10px 12px; border-top:1px solid #1e293b; }
 tr:hover td { background:#16233a; }
 .pick { color:#22c55e; font-weight:700; }
 .odds { color:#facc15; font-weight:700; font-variant-numeric:tabular-nums; }
+.ev { font-variant-numeric:tabular-nums; font-weight:600; }
 .lift { color:#60a5fa; font-weight:600; font-variant-numeric:tabular-nums; }
+.slip-h { font-size:1rem; margin:22px 0 10px; color:#e2e8f0; }
+.sub2 { color:#94a3b8; font-size:.82rem; margin:0 0 10px; }
+.warn { color:#f87171; font-size:.74rem; font-weight:400; margin-top:3px; }
+.filtered { color:#64748b; font-size:.78rem; margin-top:14px; }
 .prob { font-variant-numeric:tabular-nums; }
 .conf { display:inline-block; padding:2px 8px; border-radius:4px; font-size:.72rem; font-weight:600; color:#fff; }
 .c-mh { background:#eab308; } .c-m { background:#f97316; } .c-h { background:#3b82f6; }
@@ -1783,9 +1787,9 @@ tr:hover td { background:#16233a; }
   <span><span class="badge b-rel">RELIABLE</span> &ge;200 historical matches, beats base rate by &ge;2pt</span>
   <span><span class="badge b-agree">CONSENSUS</span> both reports pick same market + side</span>
 </div>
-<div class="note"><b>What counts as agreement:</b> the gated report (<code>picks.html</code>) and the raw model report (<code>latest.html</code>) must independently land on the <b>same market and same selection</b> for the same fixture. Only RELIABLE-tier picks are included.</div>
+<div class="note"><b>What counts as agreement:</b> the gated report (<code>picks.html</code>) and the raw model report (<code>latest.html</code>) must independently land on the <b>same market and same selection</b> for the same fixture. Only RELIABLE-tier picks are included &mdash; and only those at <b>Medium confidence or better with &ge;5pt model lift</b>: measured on resolved history, Low-confidence RELIABLE picks hit 48.2% (the weakest published subgroup) and thin-edge legs returned the worst priced ROI. Legs whose prices fail validation are listed separately because their EV cannot be verified.</div>
 __TABLE__
-<div class="foot">Generated from picks.html RELIABLE tier where the best bet matches the model's primary pick. Model probabilities are calibration-adjusted. Base rates from data/reliability.json.</div>
+<div class="foot">Generated from picks.html RELIABLE tier where the best bet matches the model's primary pick. Model probabilities are calibration-adjusted. Base rates from data/reliability.json.<br><b>Read this as a hit-rate shortlist, not a profit claim:</b> priced RELIABLE history returns roughly &minus;5% ROI at bookmaker prices (vig included) &mdash; the edge over base rate is real but does not by itself clear the margin. EV is model disagreement with the price, which history measures as model error where the two diverge widely.</div>
 </div>
 </body>
 </html>
@@ -1797,14 +1801,17 @@ def write_slip(rows: List[dict], out_path: Path, stamp: bool = True,
     """Write the timestamped consensus slip for this run (beside the picks report).
 
     A row qualifies when it is RELIABLE tier, has a best bet that is not
-    ``no_value``, and that best bet matches the row's primary market+pick
-    (which is what latest_<ts>.html shows).
+    ``no_value``, that best bet matches the row's primary market+pick
+    (which is what latest_<ts>.html shows), and it clears the slip floor:
+    Medium confidence or better and >= ``SLIP_MIN_LIFT_PTS`` model lift.
+    Legs split into priced (odds passed ``odds_guard``) and unpriced
+    (EV cannot be verified) tables.
 
     ``stamp=False`` writes exactly ``out_path``; :func:`write_report` uses it
     to pair the slip with the picks report it just wrote.  ``picks_path`` names
     that report in the slip's prose (it is otherwise derived from ``out_path``).
     """
-    agree = []
+    priced_legs, unpriced_legs, n_filtered = [], [], 0
     for r in rows:
         if r["tier"] != TIER_RELIABLE:
             continue
@@ -1814,40 +1821,74 @@ def write_slip(rows: List[dict], out_path: Path, stamp: bool = True,
         # best bet must match primary pick (= what latest_<ts>.html shows)
         if not best.get("is_primary"):
             continue
-        agree.append(r)
+        # Slip floor: Medium confidence or better and >=5pt model lift.
+        conf = best.get("confidence") or r["confidence"]
+        lift = best.get("lift_pts")
+        if (_SLIP_CONF_RANK.get(conf, 0) < _SLIP_CONF_RANK["Medium"]
+                or lift is None or lift < SLIP_MIN_LIFT_PTS):
+            n_filtered += 1
+            continue
+        # A leg whose price failed odds_guard cannot have its EV verified —
+        # it is shown separately, never mixed into the priced slip.
+        (priced_legs if best.get("odds") is not None else unpriced_legs).append(r)
 
-    if not agree:
-        table = '<div class="empty">No consensus picks this run &mdash; the two reports did not agree on any RELIABLE fixture.</div>'
-    else:
-        conf_cls = {"High": "c-h", "Medium-High": "c-mh", "Medium": "c-m", "Low": ""}
+    def _leg_table(legs, start):
+        conf_cls = {"High": "c-h", "Medium-High": "c-mh", "Medium": "c-m"}
         rows_html = []
-        for i, r in enumerate(agree, 1):
+        for i, r in enumerate(legs, start):
             best = r["best"]
             odds = f'{best["odds"]:.2f}' if best.get("odds") is not None else "—"
+            ev = (f'{best["ev_pct"]:+.1f}%' if best.get("ev_pct") is not None
+                  else "—")
             prob = f'{best["shown_prob"]:.1%}' if best.get("shown_prob") is not None else "—"
             base = f'{best["expected"]:.1%}' if best.get("expected") is not None else "—"
             lift = f'+{best["lift_pts"]:.1f}pt' if best.get("lift_pts") is not None else "—"
             conf = best.get("confidence") or r["confidence"]
             cc = conf_cls.get(conf, "")
             conf_html = f'<span class="conf {cc}">{html.escape(conf)}</span>' if cc else html.escape(conf)
+            warn = (f'<div class="warn">{html.escape(best["gap_warning"])}</div>'
+                    if best.get("gap_warning") else "")
+            note = (f'<div class="warn">{html.escape(best["note"])}</div>'
+                    if best.get("note") and not best.get("odds") else "")
             rows_html.append(
                 f'<tr><td>{i}</td>'
-                f'<td><b>{html.escape(r["home"])} v {html.escape(r["away"])}</b></td>'
+                f'<td><b>{html.escape(r["home"])} v {html.escape(r["away"])}</b>{warn}{note}</td>'
                 f'<td class="pick">{html.escape(best["pick"])}</td>'
                 f'<td>{html.escape(best["market"])}</td>'
                 f'<td class="odds">{odds}</td>'
+                f'<td class="ev">{ev}</td>'
                 f'<td class="prob">{prob}</td>'
                 f'<td class="prob">{base}</td>'
                 f'<td class="lift">{lift}</td>'
                 f'<td>{conf_html}</td>'
                 f'<td>{html.escape(r["kickoff"] or "")}</td></tr>'
             )
-        table = (
+        return (
             '<table><tr><th>#</th><th>Match</th><th>Pick</th><th>Market</th>'
-            '<th>Odds</th><th>Model</th><th>Base</th><th>Lift</th>'
+            '<th>Odds</th><th>EV</th><th>Model</th><th>Base</th><th>Lift</th>'
             '<th>Conf</th><th>Kickoff</th></tr>'
             + "".join(rows_html) + "</table>"
         )
+
+    parts = []
+    if priced_legs:
+        parts.append('<h2 class="slip-h">Priced legs &mdash; odds passed validation</h2>')
+        parts.append(_leg_table(priced_legs, 1))
+    if unpriced_legs:
+        parts.append('<h2 class="slip-h">Unpriced consensus &mdash; EV cannot be verified</h2>')
+        parts.append('<p class="sub2">These legs cleared the RELIABLE + confidence + lift '
+                     'floor but their prices failed validation (or the feed carries none), '
+                     'so no EV can be quoted. Informational only.</p>')
+        parts.append(_leg_table(unpriced_legs, len(priced_legs) + 1))
+    if n_filtered:
+        parts.append(
+            f'<p class="filtered">{n_filtered} further RELIABLE consensus pick(s) excluded '
+            f'by the slip floor (confidence below Medium or lift under '
+            f'{SLIP_MIN_LIFT_PTS:.0f}pt).</p>')
+    table = "".join(parts) if parts else (
+        '<div class="empty">No consensus picks this run &mdash; no RELIABLE fixture '
+        'cleared the slip floor (Medium+ confidence, &ge;5pt lift).</div>'
+    )
 
     if stamp:
         out = stamped_path(out_path.parent / "slip.html")

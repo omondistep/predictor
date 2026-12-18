@@ -80,7 +80,7 @@ A prediction run writes **four** HTML files:
 | `predictions/picks_<YYYYmmdd_HHMMSS>.html` | The gated report (see below) — the one to read | RELIABLE rows 58.1% vs a 45.7% base (+12.4pt, n=19,327) |
 | `predictions/latest_<YYYYmmdd_HHMMSS>.html` (slate) or `predictions/<Team>_<YYYYmmdd_HHMMSS>.html` (single match) | The classic card view: every fixture as a card with confidence, reasoning and filters | 52.7% vs a ~43.0% base (+9.7pt, n=27,465); the Low bucket is only +2.7pt |
 | `predictions/bettor_<YYYYmmdd_HHMMSS>.html` | The staking card: de-vigged edge, EV%, Quarter-Kelly stakes | Ticketed legs are logged to `kelly_log` (deduped per match/market/pick/odds) and settled by `bettor.py settle` / `audit` once results land; EV is still model disagreement, not edge |
-| `predictions/slip_<YYYYmmdd_HHMMSS>.html` | Consensus slip: RELIABLE rows whose best bet is also the primary pick | Same selection as `picks`, so there is no separate outcome to measure — a convenience view, not a second signal |
+| `predictions/slip_<YYYYmmdd_HHMMSS>.html` | Consensus slip: RELIABLE rows whose best bet is also the primary pick, at Medium+ confidence with ≥5pt model lift; priced legs (odds passed `odds_guard`) are separated from unpriced ones whose EV cannot be verified | Same RELIABLE selection as `picks` plus a quality floor — Low-confidence RELIABLE picks measured 48.2% hit / −9.0% priced ROI, the weakest published subgroup |
 
 `predictions/index.html` is navigation only: it links the four files from one
 completed run.

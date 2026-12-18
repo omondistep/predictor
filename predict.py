@@ -6990,7 +6990,7 @@ def _write_html(results, all_urls, compare_forebet, high_only,
                 _res_s = _pick_result(p, r) if has_result_h else ""
                 _ml_picks_html += f'<tr><td>{p["market"]}</td><td>{p["pick"]}</td><td>{_mp_s}</td><td>{_dv_s}</td>{_res_s}</tr>\n'
 
-        rows.append(f"""<div class="card" data-match-id="{r.get('match_id', '')}" data-exp-home="{exp_home}" data-exp-away="{exp_away}" data-exp-total="{exp_total}" data-market="{r['market']}" data-pick="{r['pick']}" data-date="{r.get('date', '')}" data-time="{r.get('time', '')}" data-above-base="{_above_base}" data-base-edge="{_base_edge}" data-draw-risk="{1 if r.get('_draw_risk_capped') else 0}" data-p-draw="{r.get('_p_draw', '')}" style="border-left: 4px solid {_c(r['confidence'])};">
+        rows.append(f"""<div class="card" data-match-id="{r.get('match_id', '')}" data-exp-home="{exp_home}" data-exp-away="{exp_away}" data-exp-total="{exp_total}" data-market="{r['market']}" data-pick="{r['pick']}" data-date="{r.get('date', '')}" data-time="{r.get('time', '')}" data-above-base="{_above_base}" data-base-edge="{_base_edge}" data-draw-risk="{1 if r.get('_draw_risk_capped') else 0}" data-p-draw="{r.get('_p_draw', '')}" data-conf="{r['confidence']}" data-league="{str(r.get('league', '')).replace('"', '')}" style="border-left: 4px solid {_c(r['confidence'])};">
 <div class="card-header">
   <span class="teams">{r['home']} vs {r['away']}</span>
   <span class="conf-badge" style="background:{_c(r['confidence'])}">{_star(r['confidence'])} {r['confidence']}</span>
@@ -7139,25 +7139,31 @@ select {{ cursor:pointer; }}
 <input type="text" id="matchSearch" placeholder="Search teams…" style="flex:1;min-width:180px;max-width:400px;padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
 <select id="filterExpTotal" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
   <option value="">Exp Goals: Any</option>
-  <option value="2.0">Under 2.0</option>
-  <option value="2.5">Under 2.5</option>
-  <option value="3.0">Under 3.0</option>
-  <option value="3.5">Under 3.5</option>
-  <option value="4.0">Under 4.0</option>
+  <option value="lt2.0">Under 2.0</option>
+  <option value="lt2.5">Under 2.5</option>
+  <option value="lt3.0">Under 3.0</option>
+  <option value="lt3.5">Under 3.5</option>
+  <option value="lt4.0">Under 4.0</option>
+  <option value="gt2.5">Over 2.5</option>
+  <option value="gt3.0">Over 3.0</option>
+  <option value="gt3.5">Over 3.5</option>
 </select>
-<select id="filterOutcome" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
-  <option value="">1X2: Any</option>
-  <option value="Home win">Home Win</option>
+<select id="filterSide" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
+  <option value="">Side: Any</option>
+  <option value="Home">Home</option>
   <option value="Draw">Draw</option>
-  <option value="Away win">Away Win</option>
+  <option value="Away">Away</option>
+  <option value="Over">Over</option>
+  <option value="Under">Under</option>
+  <option value="Yes">Yes (BTTS)</option>
+  <option value="No">No (BTTS)</option>
 </select>
 <select id="filterConf" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
   <option value="">Confidence: Any</option>
-  <option value="Near Certain">Near Certain</option>
-  <option value="High">High</option>
-  <option value="Medium-High">Medium-High</option>
-  <option value="Medium">Medium</option>
-  <option value="Low">Low</option>
+  <option value="high">High tier (Near Certain + High)</option>
+  <option value="mh">Medium-High tier and above</option>
+  <option value="med">Medium tier and above</option>
+  <option value="Low">Low only</option>
 </select>
 <select id="filterMarket" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
   <option value="">Market: Any</option>
@@ -7172,6 +7178,22 @@ select {{ cursor:pointer; }}
   <option value="ticket">Action ticket only</option>
   <option value="vetoed">Vetoed by staking gates</option>
   <option value="no-quote">No priced candidate</option>
+</select>
+<select id="filterLeague" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
+  <option value="">League: Any</option>
+  {"".join(f'<option value="{lg}">{lg}</option>' for lg in sorted(set(str(r.get('league', '')).replace('"', '') for r in filtered if r.get('league'))))}
+</select>
+<select id="filterEdge" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
+  <option value="">League edge: Any</option>
+  <option value="above">Beats base rate (reliable)</option>
+  <option value="e5">Edge +5pts or more</option>
+  <option value="e10">Edge +10pts or more</option>
+  <option value="below">Below base rate</option>
+</select>
+<select id="filterDrawRisk" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
+  <option value="">Draw risk: Any</option>
+  <option value="capped">Confidence capped only</option>
+  <option value="clear">Not draw-risk capped</option>
 </select>
 <select id="filterDate" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
   <option value="">Date: Any</option>
@@ -7191,21 +7213,34 @@ select {{ cursor:pointer; }}
 const cards = document.querySelectorAll('.card');
 const searchInput = document.getElementById('matchSearch');
 const filterExp = document.getElementById('filterExpTotal');
-const filterOutcome = document.getElementById('filterOutcome');
+const filterSide = document.getElementById('filterSide');
 const filterConf = document.getElementById('filterConf');
 const filterMarket = document.getElementById('filterMarket');
 const filterTicket = document.getElementById('filterTicket');
+const filterLeague = document.getElementById('filterLeague');
+const filterEdge = document.getElementById('filterEdge');
+const filterDrawRisk = document.getElementById('filterDrawRisk');
 const filterDate = document.getElementById('filterDate');
 const filterTime = document.getElementById('filterTime');
 const matchCount = document.getElementById('matchCount');
 
+// Confidence tiers: labels are ordinal, so "Medium-High and above" is a rank
+// cutoff, not a text match — Near Certain+High group as the top tier.
+const CONF_RANK = {{'Near Certain': 0, 'High': 1, 'Medium-High': 2, 'Medium': 3, 'Low': 4, 'Medium-Low': 4}};
+const CONF_MAX = {{'high': 1, 'mh': 2, 'med': 3}};
+
 function applyFilters() {{
   const q = (searchInput.value || '').toLowerCase().trim();
-  const maxExp = filterExp.value ? parseFloat(filterExp.value) : null;
-  const outcome = filterOutcome.value;
+  const expSel = filterExp.value;
+  const maxExp = expSel && expSel.startsWith('lt') ? parseFloat(expSel.slice(2)) : null;
+  const minExp = expSel && expSel.startsWith('gt') ? parseFloat(expSel.slice(2)) : null;
+  const side = filterSide.value;
   const conf = filterConf.value;
   const market = filterMarket.value;
   const ticket = filterTicket.value;
+  const league = filterLeague.value;
+  const edge = filterEdge.value;
+  const drawRisk = filterDrawRisk.value;
   const date = filterDate.value;
   const timeSlot = filterTime.value;
   let visible = 0;
@@ -7216,19 +7251,33 @@ function applyFilters() {{
       const teams = card.querySelector('.teams');
       if (!teams || !q.split(/\\s+/).every(w => teams.textContent.toLowerCase().includes(w))) show = false;
     }}
-    // Exp goals filter (total expected goals)
-    if (show && maxExp !== null) {{
+    // Exp goals filter (total expected goals, either direction)
+    if (show && (maxExp !== null || minExp !== null)) {{
       const t = parseFloat(card.dataset.expTotal);
-      if (isNaN(t) || t >= maxExp) show = false;
+      if (isNaN(t)) show = false;
+      else if (maxExp !== null && t >= maxExp) show = false;
+      else if (minExp !== null && t <= minExp) show = false;
     }}
-    // 1X2 outcome filter
-    if (show && outcome) {{
-      if (card.dataset.pick !== outcome) show = false;
+    // Side filter — covers every market's pick vocabulary, not just 1X2
+    if (show && side) {{
+      const p = (card.dataset.pick || '').toLowerCase();
+      const sl = side.toLowerCase();
+      const hit =
+        (sl === 'home' && (p.includes('home') || p === '1' || p === '1x' || p === '12')) ||
+        (sl === 'away' && (p.includes('away') || p === '2' || p === 'x2' || p === '12')) ||
+        (sl === 'draw' && (p.includes('draw') || p === 'x' || p === '1x' || p === 'x2')) ||
+        (sl === 'over' && p.startsWith('over')) ||
+        (sl === 'under' && p.startsWith('under')) ||
+        (sl === 'yes' && p === 'yes') ||
+        (sl === 'no' && p === 'no');
+      if (!hit) show = false;
     }}
-    // Confidence filter
+    // Confidence tier filter
     if (show && conf) {{
-      const badge = card.querySelector('.conf-badge');
-      if (!badge || !badge.textContent.includes(conf)) show = false;
+      const rank = CONF_RANK[card.dataset.conf];
+      if (rank === undefined) show = false;
+      else if (conf === 'Low') {{ if (rank < 4) show = false; }}
+      else if (rank > CONF_MAX[conf]) show = false;
     }}
     // Market filter
     if (show && market) {{
@@ -7237,6 +7286,25 @@ function applyFilters() {{
     // Staking-gate filter (set by bettor.py, not recomputed in the browser)
     if (show && ticket) {{
       if ((card.dataset.ticket || 'no-quote') !== ticket) show = false;
+    }}
+    // League filter
+    if (show && league) {{
+      if (card.dataset.league !== league) show = false;
+    }}
+    // League base-rate edge filter
+    if (show && edge) {{
+      const above = card.dataset.aboveBase === '1';
+      const be = parseFloat(card.dataset.baseEdge);
+      if (edge === 'above' && !above) show = false;
+      else if (edge === 'below' && above) show = false;
+      else if (edge === 'e5' && !(be >= 5)) show = false;
+      else if (edge === 'e10' && !(be >= 10)) show = false;
+    }}
+    // Draw-risk cap filter
+    if (show && drawRisk) {{
+      const capped = card.dataset.drawRisk === '1';
+      if (drawRisk === 'capped' && !capped) show = false;
+      else if (drawRisk === 'clear' && capped) show = false;
     }}
     // Date filter
     if (show && date) {{
@@ -7261,9 +7329,10 @@ function applyFilters() {{
   if (matchCount) matchCount.textContent = visible + ' / ' + cards.length;
 }}
 
-[searchInput, filterExp, filterOutcome, filterConf, filterMarket, filterTicket, filterDate, filterTime].forEach(el => {{
+[searchInput, filterExp, filterSide, filterConf, filterMarket, filterTicket, filterLeague, filterEdge, filterDrawRisk, filterDate, filterTime].forEach(el => {{
   if (el) el.addEventListener(el.tagName === 'INPUT' ? 'input' : 'change', applyFilters);
 }});
+applyFilters();
 </script>
 </body>
 </html>"""
@@ -7399,7 +7468,6 @@ function applyFilters() {{
         try:
             import reliable_report as _rr
             _rr.write_index(pred_dir, picks=picks_path, card=card_path,
-                            bettor=bettor_path,
                             slip=_rr.slip_path_for(picks_path))
         except Exception as _ie:
             log(f"Index update skipped: {_ie}")
@@ -9770,14 +9838,27 @@ Options:
         return
 
     if args.tomorrow:
-        # Fetch tomorrow's matches by calling fetch_today_links with days=1
-        # but redirect to links/tomorrow.html
+        # Fetch a 2-day window (today + tomorrow) and note it clearly.
+        out_file = args.out or "links/tomorrow.html"
         fetch_today_links(
-            out_file=args.out or "links/tomorrow.html",
-            days=1,
+            out_file=out_file,
+            days=2,
             high_leagues=args.high_leagues,
             min_league_accuracy=args.min_league_accuracy,
             min_league_matches=args.min_league_matches)
+        # Add a note in the links file
+        try:
+            with open(out_file) as f:
+                lines = f.readlines()
+            with open(out_file, "w") as f:
+                f.write(lines[0] + "\n")
+                f.write("# Note: This is a 2-day window (today + tomorrow).\n")
+                f.write("# Run 'pr links/tomorrow.html' to predict these matches.\n")
+                for line in lines[1:]:
+                    if line.strip():
+                        f.write(line + "\n")
+        except Exception:
+            pass
         return
 
     if args.weekday:

@@ -1662,8 +1662,9 @@ class TestLatestStakingFilter(unittest.TestCase):
         src = self._run()
         self.assertIn('id="filterTicket"', src)
         self.assertIn("card.dataset.ticket", src)
-        self.assertIn("[searchInput, filterExp, filterOutcome, filterConf, "
-                      "filterMarket, filterTicket, filterDate, filterTime]", src)
+        self.assertIn("[searchInput, filterExp, filterSide, filterConf, "
+                      "filterMarket, filterTicket, filterLeague, filterEdge, "
+                      "filterDrawRisk, filterDate, filterTime]", src)
 
     def test_card_html_is_annotated_from_one_bettor_build(self):
         src = self._run()
@@ -2073,7 +2074,6 @@ class TestReportFileProvenance(unittest.TestCase):
             old = {
                 "picks": d / "picks_20260101_010101.html",
                 "card": d / "latest_20260101_010101.html",
-                "bettor": d / "bettor_20260101_010101.html",
                 "slip": d / "slip_20260101_010101.html",
             }
             for p in old.values():
@@ -2085,7 +2085,7 @@ class TestReportFileProvenance(unittest.TestCase):
                                                    "20260202_020202"))
                 newer.write_text("newer")
             R.write_index(d, picks=old["picks"], card=old["card"],
-                          bettor=old["bettor"], slip=old["slip"])
+                          slip=old["slip"])
             idx = (d / "index.html").read_text()
             for p in old.values():
                 self.assertIn(p.name, idx)
