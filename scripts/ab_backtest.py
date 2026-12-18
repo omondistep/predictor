@@ -134,10 +134,12 @@ def main():
     print(f"Market switches: {switches}/{total}")
     print(f"\nNEW BY MARKET:")
     for m, (t, c) in sorted(by_market.items()):
-        print(f"  {m:6s}: {c}/{t} = {c/t*100:.1f}%")
+        if t:
+            print(f"  {m:6s}: {c}/{t} = {c/t*100:.1f}%")
     print(f"\nNEW BY CONFIDENCE:")
     for m, (t, c) in sorted(by_conf.items()):
-        print(f"  {m:14s}: {c}/{t} = {c/t*100:.1f}%")
+        if t:
+            print(f"  {m:14s}: {c}/{t} = {c/t*100:.1f}%")
     print(f"\nCHANGES (first 40):")
     for e in examples:
         print(e)

@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """Filter predictions/latest.html into predictions/output.html.
 
-Keeps cards that satisfy the "filtered output" criteria derived from the
-successful betslip analysis:
+Keeps cards that clear both house tests, read from machine-readable card
+attributes rather than display text:
 
-  - Medium-High confidence
-  - Forebet agrees with both Poisson and ML on 1X2 (all three agree)
-  - League 7d accuracy > 50%
-  - Primary pick is a favourite (odds < 2.0)
-  - Forebet O1.5 >= 56% (best-effort, when parseable)
+  - **Above base rate** — the exact competition is measured above its own
+    base rate (``data-above-base="1"``, the same verdict behind the
+    "✓ Above base rate" badge).  An unmeasured or at-base league is dropped.
+  - **Consensus** — Poisson, ML and Forebet all pick the same 1X2 outcome
+    (``data-1x2-agreement="all3"``).  The weaker tier where only Poisson and
+    ML agree and Forebet differs (``models``) is *not* kept.
+  - House-blocked fixtures (reserve/youth and draw-risk-capped picks) are
+    always removed.
 
 Usage:
     python scripts/filter_output.py [latest.html] [output.html]
-Defaults to predictions/latest.html -> predictions/output.html.
+Defaults to predictions/latest_<latest timestamp>.html -> predictions/output.html.
 """
 import re
 import sys
@@ -29,6 +32,17 @@ PRED_DIR = Path(__file__).resolve().parent.parent / "predictions"
 def _attr(block, name):
     m = re.search(rf'data-{name}="([^"]*)"', block)
     return m.group(1) if m else None
+
+
+def _script_or_end(html, start):
+    """Index of the first ``<script>`` at/after *start*, else ``len(html)``.
+
+    ``str.find`` returns -1 when a card report has no trailing script; slicing
+    with that would silently drop the last character and fold the page tail
+    into the card block.
+    """
+    idx = html.find("<script>", start)
+    return idx if idx != -1 else len(html)
 
 
 def _league7d_pct(block):
@@ -94,23 +108,44 @@ def _house_blocked(block):
     return bool(home and away and is_reserve_fixture(home, away))
 
 
+def _agreement_state(block):
+    """Read the 1X2 consensus tier from the summary banner.
+
+    The banner carries an explicit ``data-1x2-agreement`` state.  Older runs
+    made before that attribute existed still have the unambiguous wording, so
+    recognise the two text forms as a fallback.  A card that only says
+    ``Forebet agrees: ...`` is *not* assumed to be all-three — that is the
+    ambiguous badge this state exists to replace.
+    """
+    state = _attr(block, "1x2-agreement")
+    if state:
+        return state
+    plain = re.sub(r"<[^>]+>", " ", block).replace("&middot;", "·")
+    if "Forebet agrees:" in plain and "Models agree:" in plain:
+        return "all3"
+    if "Models agree:" in plain and "Forebet differs:" in plain:
+        return "models"
+    return None
+
+
+def _above_base(block):
+    """True when the competition is measured above its own base rate.
+
+    Prefers the explicit ``data-above-base`` attribute; falls back to the
+    badge text for reports written before it existed.
+    """
+    state = _attr(block, "above-base")
+    if state is not None:
+        return state == "1"
+    return "Above base rate:" in block
+
+
 def _keep(block):
     if _house_blocked(block):
         return False
-    if "Medium-High" not in block:
+    if not _above_base(block):
         return False
-    if "Forebet agrees" not in block:
-        return False
-    l7 = _league7d_pct(block)
-    if l7 is None or l7 <= 50:
-        return False
-    po = _primary_odds(block)
-    if po is None or not (po < 2.0):
-        return False
-    o15 = _o15(block)
-    if o15 is not None and o15 < 56:
-        return False
-    return True
+    return _agreement_state(block) == "all3"
 
 
 def main(src=None, dst=None):
@@ -132,7 +167,8 @@ def main(src=None, dst=None):
 
     blocks = []
     for i, (start, fid) in enumerate(card_starts):
-        end = card_starts[i + 1][0] if i + 1 < len(card_starts) else html.find("<script>", start)
+        end = (card_starts[i + 1][0] if i + 1 < len(card_starts)
+               else _script_or_end(html, start))
         blocks.append(html[start:end])
 
     kept = [b for b in blocks if _keep(b)]
@@ -140,19 +176,20 @@ def main(src=None, dst=None):
 
     first_start = card_starts[0][0] if card_starts else 0
     head = html[:first_start]
-    script_idx = html.find("<script>", card_starts[-1][0]) if card_starts else len(html)
+    script_idx = _script_or_end(html, card_starts[-1][0]) if card_starts else len(html)
     tail = html[script_idx:]
 
     import datetime
-    title = f"Predictions (Filtered: fav odds<2, Forebet agrees, League7d>50%, Medium-High, O1.5>=56%, no draw-risk/reserve) — {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}"
+    title = (f"Predictions (Filtered: above base rate + Poisson/ML/Forebet agree, "
+             f"no draw-risk/reserve) — {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}")
     head = re.sub(r"<title>.*?</title>", f"<title>{title}</title>", head, count=1)
 
     banner = (
         f'<h1>Predictions Report (Filtered)</h1>\n'
-        f'<p class="sub">Filtered output — {len(kept)} picks meeting criteria: '
-        f'favorite odds (&lt;2.0), model agrees with Forebet, league 7d accuracy &gt;50%, '
-        f'Medium-High confidence, Forebet O1.5 &ge;56%, with draw-risk-capped '
-        f'and reserve/youth fixtures removed. Generated from {src.name}.</p>\n'
+        f'<p class="sub">Filtered output — {len(kept)} picks where the exact '
+        f'competition is measured above its own base rate and Poisson, ML and '
+        f'Forebet all agree on the 1X2 outcome, with draw-risk-capped and '
+        f'reserve/youth fixtures removed. Generated from {src.name}.</p>\n'
         f'<div class="stats"><div class="stat">Picks <span>{len(kept)}</span></div></div>\n'
     )
 
@@ -160,6 +197,7 @@ def main(src=None, dst=None):
     dst = stamped_path(dst)
     dst.write_text(out)
     print(f"Wrote {dst} ({len(out)} bytes)")
+    return dst
 
 
 if __name__ == "__main__":

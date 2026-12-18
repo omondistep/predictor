@@ -65,6 +65,12 @@ learn-daemon()  { "$PREDICTOR_PY" "$PREDICTOR_DIR/scripts/auto_learn.py" --daemo
 book()        { "$PREDICTOR_PY" "$PREDICTOR_DIR/scripts/bettor.py" card "$@"; }
 bettor-audit(){ "$PREDICTOR_PY" "$PREDICTOR_DIR/scripts/bettor.py" audit "$@"; }
 
+# ── Retention cleanup (generated files older than 36h) ─────────────────────
+# pr-clean              — dry run: show what would be deleted
+# pr-clean --apply      — delete now
+pr-clean() { "$PREDICTOR_PY" "$PREDICTOR_DIR/scripts/cleanup.py" "$@"; }
+cleanup()  { pr-clean "$@"; }
+
 # ── Confidence updater ──────────────────────────────────────────────────────
 cnf()      { "$PREDICTOR_PY" "$PREDICTOR_DIR/scripts/cnfupdate.py" "$@"; }
 cnfupdate(){ "$PREDICTOR_PY" "$PREDICTOR_DIR/scripts/cnfupdate.py" "$@"; }

@@ -250,10 +250,13 @@ def _pct(n, d):
 def audit():
     report = {}
 
-    # A. Confidence calibration
+    # A. Confidence calibration — per market, not pooled.  Pooling mixes
+    # markets with different base rates (DC hits ~85%, 1X2 ~40%) and produced
+    # a spurious "underconfidence" reading: per market the model is mostly
+    # OVERCONFIDENT (realised hit sits below stated model_prob).
     rows = _try(
-        "SELECT confidence, COUNT(*) n, SUM(correct) correct "
-        "FROM calibration_log GROUP BY confidence ORDER BY n DESC"
+        "SELECT confidence, market, COUNT(*) n, SUM(correct) correct "
+        "FROM calibration_log GROUP BY confidence, market ORDER BY n DESC"
     )
     if isinstance(rows, dict):
         report["confidence"] = rows
@@ -307,24 +310,69 @@ def audit():
              "gap": _pct(r["ml_correct"], r["ml_total"]) - _pct(r["poisson_correct"], r["poisson_total"])}
             for r in ml[:10]
         ]
+        report["ml_vs_poisson_best"] = [
+            {**r, "ml_pct": _pct(r["ml_correct"], r["ml_total"]),
+             "poisson_pct": _pct(r["poisson_correct"], r["poisson_total"]),
+             "gap": _pct(r["ml_correct"], r["ml_total"]) - _pct(r["poisson_correct"], r["poisson_total"])}
+            for r in sorted(ml, key=lambda x: -(_pct(x["ml_correct"], x["ml_total"]) - _pct(x["poisson_correct"], x["poisson_total"])))[:5]
+        ]
+    # How much of the ML-vs-Poisson evidence is the pooled "default" bucket?
+    # ml_league_accuracy is one row per (league, market); the share that
+    # matters is the fraction of scored fixtures (ml_total) sitting in it.
+    sh = _try(
+        "SELECT COALESCE(SUM(ml_total),0) total, "
+        "COALESCE(SUM(CASE WHEN league='default' THEN ml_total ELSE 0 END),0) dflt, "
+        "COUNT(DISTINCT league) leagues FROM ml_league_accuracy"
+    )
+    if isinstance(sh, list) and sh:
+        s = sh[0]
+        s["default_pct"] = round(100.0 * (s["dflt"] or 0) / s["total"], 1) if s["total"] else 0.0
+        report["ml_default_share"] = s
 
-    # D. Stored bias corrections (largest |bias|)
+    # D. Bias corrections that are actually APPLIED at predict time.
+    # calibration_learner only applies rows with sample_count >= 25
+    # (MIN_BIAS_SAMPLES), shrunk by n/(n+15) and capped at |0.40|.  Rows below
+    # the floor are stored but inert — listing them as "active" overstates the
+    # corrections the model really makes, so this section mirrors the applied
+    # math and shows the effective (post-shrink) bias.
+    _BIAS_MIN_N = 25      # database.MIN_BIAS_SAMPLES
+    _BIAS_SHRINK_K = 15.0 # calibration_learner.apply_bias_correction
+    _BIAS_MAX = 0.40
     b = _try(
         "SELECT league, market, threshold, bucket, bias, sample_count "
-        "FROM calibration_bias WHERE sample_count >= 10 ORDER BY ABS(bias) DESC LIMIT 15"
+        "FROM calibration_bias WHERE sample_count >= ? "
+        "ORDER BY ABS(bias) * sample_count / (sample_count + ?) DESC LIMIT 15",
+        (_BIAS_MIN_N, _BIAS_SHRINK_K),
     )
+    if isinstance(b, list):
+        for r in b:
+            n = r["sample_count"] or 0
+            eff = r["bias"] * (n / (n + _BIAS_SHRINK_K)) if n else 0.0
+            r["applied_bias"] = round(max(-_BIAS_MAX, min(_BIAS_MAX, eff)), 3)
     report["bias_corrections"] = b
 
-    # E. Kelly ROI
-    k = _try("SELECT COUNT(*) n, ROUND(SUM((CASE WHEN result=1 THEN odds-1 ELSE -1 END)*stake),2) pnl, "
-             "ROUND(SUM(stake),2) staked FROM kelly_log")
+    # E. Kelly ROI — settle anything whose match has finished, then score
+    # only resolved rows (result: 1 win, 0 loss, 2 push).  kelly_stake is a
+    # fraction of bankroll.
+    try:
+        from database import settle_kelly_log
+        settle_kelly_log()
+    except Exception:
+        pass
+    k = _try("SELECT COUNT(*) n, "
+             "ROUND(SUM(CASE WHEN result=1 THEN (odds-1)*kelly_stake "
+             "WHEN result=0 THEN -kelly_stake ELSE 0 END),4) pnl, "
+             "ROUND(SUM(kelly_stake),4) staked FROM kelly_log "
+             "WHERE result IS NOT NULL")
     if isinstance(k, dict):
         report["kelly"] = {"error": k["_error"]}
     elif k and k[0]["n"]:
         roi = round(100.0 * k[0]["pnl"] / k[0]["staked"], 1) if k[0]["staked"] else 0.0
         report["kelly"] = {**k[0], "roi_pct": roi}
     else:
-        report["kelly"] = {"n": 0}
+        pend = _try("SELECT COUNT(*) n FROM kelly_log WHERE result IS NULL")
+        report["kelly"] = {"n": 0,
+                           "pending": pend[0]["n"] if isinstance(pend, list) and pend else 0}
 
     return report
 
@@ -336,15 +384,15 @@ def print_audit(report):
     L("SHARP'S WEAKNESS REPORT  (history.db)")
     L("=" * 72)
 
-    L("\n[A] CONFIDENCE CALIBRATION")
-    L(f"{'Confidence':<14}{'n':>8}{'hit%':>8}{'target':>9}  status")
-    L("-" * 60)
+    L("\n[A] CONFIDENCE CALIBRATION (per market — pooled rates mix base rates)")
+    L(f"{'Confidence':<14}{'market':<7}{'n':>8}{'hit%':>8}{'target':>9}  status")
+    L("-" * 66)
     for b in report.get("confidence", []):
         if "error" in b:
             L(f"  db error: {b['error']}")
             break
         tgt = f"{b['target_pct']:.0f}%" if b["target_pct"] is not None else "—"
-        L(f"{b['confidence']:<14}{b['n']:>8}{b['pct']:>8}{tgt:>9}  {b['status']}")
+        L(f"{b['confidence']:<14}{(b.get('market') or '—'):<7}{b['n']:>8}{b['pct']:>8}{tgt:>9}  {b['status']}")
 
     L("\n[B] WORST LEAGUES PER MARKET  (pooled; top 5 shown, min 25 samples)")
     wm = report.get("league_market_worst", {})
@@ -366,22 +414,45 @@ def print_audit(report):
             L("\n  ML vs Poisson (leagues where ML trails, worst gap):")
             for r in worst_ml:
                 L(f"  {r['league'][:32]:<34} ML {r['ml_pct']:>5.1f}% vs Poisson {r['poisson_pct']:>5.1f}%  (n={r['ml_total']})")
+        best_ml = report.get("ml_vs_poisson_best", [])
+        if best_ml:
+            L("\n  ML vs Poisson (leagues where ML leads, best gap):")
+            for r in best_ml:
+                L(f"  {r['league'][:32]:<34} ML {r['ml_pct']:>5.1f}% vs Poisson {r['poisson_pct']:>5.1f}%  (n={r['ml_total']})")
+        sh = report.get("ml_default_share")
+        if sh:
+            L(f"\n  default-league share: {sh['default_pct']}% of scored fixtures "
+              f"({sh['dflt']}/{sh['total']}) across {sh['leagues']} league keys — "
+              "pooled evidence, not a competition")
 
-    L("\n[D] ACTIVE BIAS CORRECTIONS (|bias| top, n>=10)")
+    L("\n[D] APPLIED BIAS CORRECTIONS (effective bias after n/(n+15) shrink, "
+      "|.|<=0.40, n>=25)")
     for b in report.get("bias_corrections", []):
         if "error" in b:
             L("  db error")
             break
-        L(f"  {b['league'][:22]:<24}{b['market']:<6}{b['bucket']:<12}{b['bias']:+.3f}  n={b['sample_count']}")
+        L(f"  {b['league'][:22]:<24}{b['market']:<6}{b['bucket']:<12}"
+          f"{b.get('applied_bias', b['bias']):+.3f}  n={b['sample_count']}"
+          f"  (raw {b['bias']:+.3f})")
 
     L("\n[E] KELLY LOG")
     k = report.get("kelly", {})
     if k.get("n"):
         L(f"  bets={k['n']}  staked={k['staked']}  pnl={k['pnl']}  ROI={k['roi_pct']}%")
+        if k.get("pending"):
+            L(f"  (+{k['pending']} unsettled)")
+    elif k.get("pending"):
+        L(f"  {k['pending']} pick(s) logged, awaiting results")
     else:
         L("  empty (no staking history yet)")
 
     L("\n[DONE]")
+
+
+def cmd_settle(args):
+    from database import settle_kelly_log
+    n = settle_kelly_log()
+    print(f"settled {n} kelly_log row(s)")
 
 
 def cmd_audit(args):
@@ -625,6 +696,46 @@ def _stake(odds, prob, kelly_frac, cap):
     return round(min((odds * prob - 1) / b * kelly_frac, cap), 3)
 
 
+def _kelly_match_id(url):
+    """Resolve a Forebet match URL to history.db matches.id so a logged pick
+    can be settled when the result lands.  Falls back to the trailing match
+    id when the stored URL spelling differs."""
+    if not url:
+        return None
+    rows = _try("SELECT id FROM matches WHERE forebet_url = ?", (url,))
+    if isinstance(rows, list) and rows:
+        return rows[0]["id"]
+    m = re.search(r"-(\d{5,})", url)
+    if m:
+        rows = _try("SELECT id FROM matches WHERE forebet_url LIKE ?",
+                    (f"%-{m.group(1)}",))
+        if isinstance(rows, list) and rows:
+            return rows[0]["id"]
+    return None
+
+
+def _log_kelly(entries):
+    """Persist ticketed picks to kelly_log so `audit` [E] can measure real
+    ROI.  Only priced legs with a positive stake are logged; legs that never
+    resolved to a matches row are skipped (they could never settle)."""
+    try:
+        from database import record_kelly_pick
+    except Exception:
+        return 0
+    logged = 0
+    for e in entries:
+        if not e.get("odds") or not e.get("stake_pct"):
+            continue
+        mid = _kelly_match_id(e.get("_forebet_url"))
+        if mid is None:
+            continue
+        record_kelly_pick(mid, e.get("market"), e.get("pick"),
+                          e.get("model_prob"), e.get("fair_prob"),
+                          e["stake_pct"] / 100.0, e.get("odds"))
+        logged += 1
+    return logged
+
+
 def build_card(matches):
     """Compute the bettor's card from a list of match dicts.
 
@@ -736,6 +847,7 @@ def build_card(matches):
                 "market": mkt, "pick": pick, "confidence": conf,
                 "model_prob": round(prob, 4),
                 "is_primary": is_primary,
+                "_forebet_url": m.get("forebet_url") or m.get("url"),
             }
             if final_market == mkt and final_pick and pick != final_pick:
                 entry["contradicts_final"] = f"{final_market}:{final_pick}"
@@ -935,6 +1047,7 @@ def cmd_card(args):
     picks = card["all_candidates"]
     value = card["value_picks"]
     skipped_finished = card["skipped_finished"]
+    n_logged = _log_kelly(value)
 
     if args.json:
         out = {"value_picks": value, "all_candidates": picks, "skipped_finished": skipped_finished,
@@ -946,7 +1059,8 @@ def cmd_card(args):
                "blocked_not_reliable": card.get("blocked_not_reliable"),
                "blocked_below_edge": card.get("blocked_below_edge"),
                "blocked_low_conf": card.get("blocked_low_conf"),
-               "blocked_contradict": card.get("blocked_contradict")}
+               "blocked_contradict": card.get("blocked_contradict"),
+               "logged_to_kelly": n_logged}
         print(json.dumps(out, indent=2, ensure_ascii=False))
         return
 
@@ -983,6 +1097,7 @@ def cmd_card(args):
         nticket = sum(p["stake_pct"] for p in value)
         print(f"\n  Ticket: {len(value)} single(s) — one/best +EV leg per match, "
               f"total {nticket:.1f}% of bankroll"
+              + (f" | {n_logged} logged to kelly_log" if n_logged else "")
               + (f" | {card.get('capped_off', 0)} leg(s) cut by the {TOTAL_BANKROLL_CAP_PCT:.0f}% cap"
                  if card.get("capped_off") else "")
               + f" | {card.get('shadowed', 0)} same-match leg(s) shadowed"
@@ -995,6 +1110,16 @@ def cmd_card(args):
                  if (card.get('blocked_not_reliable') or card.get('blocked_below_edge')
                      or card.get('blocked_low_conf') or card.get('blocked_contradict'))
                  else ""))
+    # Reserve / second-team legs stay visible but are never bettable — name
+    # them so a B-team fixture cannot hide inside a gate count.
+    _res_blocked = [p for p in picks
+                    if "reserve/second team" in (p.get("note") or "")]
+    if _res_blocked:
+        print(f"\n  Reserve-blocked ({len(_res_blocked)} leg(s) — never bettable):")
+        for p in _res_blocked[:12]:
+            print(f"    {p['match'][:42]:<44}{p['market']}:{p['pick']}")
+        if len(_res_blocked) > 12:
+            print(f"    … and {len(_res_blocked) - 12} more")
     if args.all:
         passed = {id(p) for p in value}
         losers = [p for p in picks if id(p) not in passed and "note" not in p]
@@ -1328,6 +1453,11 @@ def _analyze_leg(leg, fx, acc):
          "edge_pct": None, "ev_pct": None, "confidence": None,
          "stake_pct": 0.0, "reliability": None, "verdict": "NO-DATA",
          "why": "", "flags": []}
+    # Reserve / second-team flag is knowable from the team names alone, so it
+    # is stamped before any fixture lookup — a B-team leg must show the flag
+    # even when the fixture never reached the pipeline (NO-DATA).
+    if is_reserve_fixture(leg.get("home", ""), leg.get("away", "")):
+        e["flags"].append("reserve/second team")
     if leg["market"] is None:
         e["why"] = "unrecognised pick token — check the slip line"
         return e
@@ -1339,6 +1469,7 @@ def _analyze_leg(leg, fx, acc):
     src = fx.get("_preds") or fx
     e["league"] = _clean_league(src.get("league") or fx.get("league"))
     e["date"] = src.get("date") or fx.get("match_date")
+    e["_forebet_url"] = src.get("forebet_url") or fx.get("forebet_url")
     if src.get("actual_home_goals") is not None:
         e["verdict"] = "KILL"
         e["why"] = "already finished — not a bet"
@@ -1420,9 +1551,6 @@ def _analyze_leg(leg, fx, acc):
     e["_rel"] = rel
     e["stake_pct"] = round(_stake(bp, prob, 0.25, 0.05) * rel * 100, 2)
 
-    both = f"{leg['home']} {leg['away']}"
-    if is_reserve_fixture(leg.get("home", ""), leg.get("away", "")):
-        e["flags"].append("reserve/second team")
     if grade == "unknown":
         e["flags"].append("league unverified (exact n<20)")
     if bp >= 4.0:
@@ -1755,6 +1883,7 @@ def cmd_research(args):
     m_bets = sorted([e for e in merged if e["verdict"] == "BET"],
                     key=lambda e: -e["ev_pct"])
     m_total = sum(e["stake_pct"] for e in m_bets)
+    _log_kelly(m_bets)
 
     if args.json:
         print(json.dumps({"legs": merged, "summary": {"total": len(merged), **m_counts},
@@ -1812,6 +1941,7 @@ def cmd_slip(args):
     bets = sorted([e for e in entries if e["verdict"] == "BET"],
                   key=lambda e: -e["ev_pct"])
     total_stake = sum(e["stake_pct"] for e in bets)
+    n_logged = _log_kelly(bets)
 
     if args.json:
         print(json.dumps({
@@ -1819,10 +1949,13 @@ def cmd_slip(args):
             "summary": {"total": len(entries), **counts},
             "action": bets,
             "total_stake_pct": round(total_stake, 2),
+            "logged_to_kelly": n_logged,
         }, indent=2, ensure_ascii=False))
         return
 
     _print_slip_verdict(entries, bets, counts, title="SLIP VERDICT")
+    if n_logged:
+        print(f"\n[kelly] {n_logged} pick(s) logged to kelly_log for ROI tracking")
 
     if args.html:
         out_file = stamped_path(REPO / "predictions" / "verdict.html")
@@ -1850,7 +1983,17 @@ def _print_slip_verdict(entries, bets, counts, title="SLIP VERDICT",
         ep = f"{e['edge_pct']:+5.1f}" if e["edge_pct"] is not None else "  — "
         ev = f"{e['ev_pct']:+5.1f}" if e["ev_pct"] is not None else "  — "
         conf = (e["confidence"] or "—")[:10]
-        why = e["why"].replace("\n", " ")[:44]
+        why = e["why"].replace("\n", " ")
+        # Red flags (reserve side, unverified league, longshot, pipeline
+        # flags) belong in the terminal table too — the HTML renders them in
+        # the same WHY cell, so the two outputs must not disagree.  The why
+        # text is truncated first so the flags always survive.
+        _reds = [f for f in e["flags"]
+                 if f in RED_FLAGS or f.startswith("pipeline red flag:")]
+        if _reds:
+            why = why[:36].rstrip() + "  [" + ", ".join(_reds) + "]"
+        else:
+            why = why[:64]
         print(f"{e['leg']:<3}{e['match'][:31]:<32}{disp_pick[:16]:<17}{odds:>6}"
               f"{mp:>7}{fp:>7}{ep:>7}{ev:>7}{conf:<11}{e['verdict']:<9}{why}")
     print("-" * 100)
@@ -2187,6 +2330,9 @@ def main():
 
     l = sub.add_parser("learn", help="run local calibration learning (bias + retrain)")
     l.set_defaults(fn=cmd_learn)
+
+    st = sub.add_parser("settle", help="resolve kelly_log rows whose matches have finished")
+    st.set_defaults(fn=cmd_settle)
 
     args = ap.parse_args()
     if args.cmd == "card" and not args.file:

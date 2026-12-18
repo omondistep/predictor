@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Fit the out-of-sample calibration map for the ML Over 2.5 probability.
+"""Fit an optional calibration map for the ML Over 2.5 probability.
 
 The ML over-probability is fitted on history it has already seen, so it cannot
 be calibrated in-sample. This script trains a fresh model on matches before a
-cutoff, scores the ex-ante matches after it, and fits a two-parameter Platt map
-logit(p_cal) = a + b * logit(p_raw) on those out-of-sample predictions.
+cutoff and scores the ex-ante matches after it. The post-cutoff rows are split
+chronologically: the earliest 60% fit the two-parameter Platt map
+logit(p_cal) = a + b * logit(p_raw), and the latest 40% validate it.
 
-Output: ml_models/ml_predictor/ou_platt.json, read by MLPredictor.predict_from_row.
-The map is a bias correction. Re-run it after material retrains.
+The map is written with ``active: true`` only when that chronological holdout
+lowers log-loss by at least 0.001. ``MLPredictor.load`` ignores inactive maps,
+so a stale or unvalidated map can never touch production probabilities. An
+earlier version of this script used random KFold on the evaluation window,
+which leaked future outcomes; that map was measured to *raise* log-loss on
+Sep/Oct 2026 and is deliberately not loaded any more.
 
 Usage:  .venv/bin/python scripts/fit_ou_platt.py [--cutoff 2026-09-01]
 """
@@ -21,7 +26,6 @@ from pathlib import Path
 
 import numpy as np
 from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import KFold
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -115,32 +119,47 @@ def main():
         aw = np.array([r["actual_away_goals"] for r in rs])
         y1 = np.where(hs > aw, 2, np.where(hs == aw, 1, 0)).astype(np.int32)
         y2 = ((hs + aw) > 2).astype(np.int32)
-        return X, y1, y2
+        return X, y1, y2, rs
 
-    Xtr, y1tr, y2tr = xy(train)
-    Xte, _, y2te = xy(test)
-    sel = M.select_features(Xtr, y1tr, y2tr, max_features=50, min_independent=30)
+    Xtr, y1tr, y2tr, _ = xy(train)
+    Xte, _, y2te, test_ok = xy(test)
+    sel = M.select_features(Xtr, y1tr, y2tr, max_features=55, min_independent=30)
     ml = M.MLPredictor()
     ml.train(Xtr, y1tr, y2tr, sample_weights=None, calibration_method="sigmoid",
              dates=None, feature_indices=sel)
     p_raw = ml.predict_proba_ou(Xte[:, sel])[:, 1]
 
+    # Chronological split *inside* the evaluation window: fit the map on the
+    # earliest 60%, score it on the latest 40% the map never saw. Random KFold
+    # here would let a match's own outcome help fit the map that scores it.
+    order = np.argsort([_day(r["match_date"]) for r in test_ok], kind="stable")
+    p_raw = p_raw[order]
+    y2te = y2te[order]
+    n_fit = int(len(y2te) * 0.60)
     lg = _logit(p_raw).reshape(-1, 1)
-    cv = np.zeros(len(y2te))
-    for tr, te in KFold(5, shuffle=True, random_state=0).split(lg):
-        clf = LogisticRegression(C=1e6).fit(lg[tr], y2te[tr])
-        cv[te] = clf.predict_proba(lg[te])[:, 1]
-    final = LogisticRegression(C=1e6).fit(lg, y2te)
-    a = float(final.intercept_[0])
-    b = float(final.coef_[0][0])
+    clf = LogisticRegression(C=1e6).fit(lg[:n_fit], y2te[:n_fit])
+    a = float(clf.intercept_[0])
+    b = float(clf.coef_[0][0])
+    p_map = clf.predict_proba(lg[n_fit:])[:, 1]
+    raw_val = _ll(p_raw[n_fit:], y2te[n_fit:])
+    map_val = _ll(p_map, y2te[n_fit:])
+    gain = raw_val - map_val
 
     report = {
         "a": a, "b": b,
+        # MLPredictor.load only applies a map with active=true and a positive
+        # validated gain, so an unhelpful fit is written but never used.
+        "active": bool(gain >= 0.001),
+        "validated_logloss_gain": round(gain, 4),
         "fitted_on": {"cutoff": args.cutoff, "train_rows": len(train),
-                      "test_rows": len(test), "test_over_rate": round(float(y2te.mean()), 4)},
-        "cv_logloss_raw": round(_ll(p_raw, y2te), 4),
-        "cv_logloss_platt": round(_ll(cv, y2te), 4),
-        "constant_base_logloss": round(_ll(np.full(len(y2te), y2te.mean()), y2te), 4),
+                      "test_rows": len(test_ok),
+                      "test_over_rate": round(float(y2te.mean()), 4),
+                      "map_fit_rows": n_fit,
+                      "map_validation_rows": len(y2te) - n_fit},
+        "validation_logloss_raw": round(raw_val, 4),
+        "validation_logloss_platt": round(map_val, 4),
+        "constant_base_logloss": round(
+            _ll(np.full(len(y2te), y2te.mean()), y2te), 4),
         "fitted_at": dt.datetime.now().isoformat(timespec="seconds"),
     }
     OUT.write_text(json.dumps(report, indent=2))

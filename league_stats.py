@@ -323,6 +323,77 @@ def market_stat(label: str, market: str, days: int | None = None) -> dict:
     return _summary(records, key, market)
 
 
+def forebet_stat(label: str, market: str | None = None,
+                 days: int | None = 7) -> dict:
+    """Forebet's OWN pick accuracy for one exact competition (and market).
+
+    The model-accuracy series (`league_stat`/`market_stat`) scores OUR pick
+    (`calibration_log.correct`).  This scores Forebet's independent prediction
+    (`calibration_log.forebet_correct`, stored per market by
+    `database.store_market_results`): Forebet's 1X2 call `forebet_pred`, its
+    O/U 2.5 call (`forebet_over25_pct > 50`) and its BTTS call
+    (`forebet_btts_yes_pct > 50`).  Rows where Forebet had no usable signal
+    (`forebet_correct IS NULL`) are excluded.  Same exact-competition keying,
+    same `days` window, same fixture dedup.  Raw hit rate, not base-relative
+    shrunk, so it can sit beside the model's `pct` for a like-for-like
+    comparison; `n` is reported so a thin sample stays visible (house rule:
+    don't act on n < MIN_SAMPLES).
+    """
+    empty = {"market": market, "league_key": None, "n": 0, "correct": 0,
+             "pct": 0.0, "measured": False}
+    aliases = league_aliases(label)
+    if not aliases:
+        return empty
+    try:
+        from database import get_db
+        conn = get_db()
+        params: list = []
+        mk_sql = ""
+        if market is not None:
+            mk_sql = " AND c.market = ?"
+            params.append(market)
+        day_sql = ""
+        if days:
+            day_sql = " AND c.created_at >= datetime('now', ?)"
+            params.append(f"-{int(days)} days")
+        rows = conn.execute(
+            "SELECT c.league AS cleague, m.league AS mleague, "
+            "c.match_id AS match_id, c.market AS market, "
+            "c.forebet_correct AS fc, c.created_at AS created_at, "
+            "m.forebet_url AS url "
+            "FROM calibration_log c LEFT JOIN matches m ON m.id = c.match_id "
+            f"WHERE c.forebet_correct IS NOT NULL{mk_sql}{day_sql}",
+            params,
+        ).fetchall()
+        conn.close()
+    except Exception:
+        return empty
+
+    # calibration/match league text is raw; match on the normalised key.
+    alias_set = set(aliases)
+    key = aliases[0]
+    seen = set()   # one Forebet vote per fixture per market
+    n = 0
+    hits = 0
+    for r in rows:
+        if market is not None and (r["market"] or "?") != market:
+            continue
+        keys = set(league_aliases(r["cleague"])) | set(league_aliases(r["mleague"]))
+        if not (keys & alias_set):
+            continue
+        fixture = (_fixture_key(r["match_id"], r["url"]), r["market"] or "?")
+        if fixture in seen:
+            continue
+        seen.add(fixture)
+        n += 1
+        hits += 1 if r["fc"] else 0
+    if not n:
+        return {"market": market, "league_key": key, "n": 0, "correct": 0,
+                "pct": 0.0, "measured": False}
+    return {"market": market, "league_key": key, "n": n, "correct": hits,
+            "pct": round(100.0 * hits / n, 1), "measured": True}
+
+
 def league_stat(label: str, days: int | None = None) -> dict:
     """Base-relative reliability across all markets for one exact competition."""
     records, key = _records(label, None, days)

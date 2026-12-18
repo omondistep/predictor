@@ -740,6 +740,16 @@ def detect_league(text: str) -> str:
     # General Reserve / Youth catch-all
     if "reserve" in t or "u21" in t or "u23" in t or "juniors" in t:
         return "reserve-leagues"
+    # Slugified-name fallback: an unclassified competition gets its own stats
+    # bucket (keyed exactly like league_stats) instead of pooling into
+    # "default", where one pooled row would vouch for every unmeasured league.
+    try:
+        import league_stats
+        key = league_stats.league_key(text)
+        if key:
+            return key.replace(" ", "-")
+    except Exception:
+        pass
     return "default"
 
 
@@ -884,7 +894,9 @@ def _get_league_recent_performance(league: str) -> dict:
     A 40% 1X2 week in a draw-heavy league is no longer "cold" by definition.
     """
     empty = {"overall": {"total": 0, "correct": 0, "pct": 0},
-             "markets": {}, "rating": "unknown", "summary": "No recent data (7d)"}
+             "markets": {}, "rating": "unknown", "summary": "No recent data (7d)",
+             "forebet": {"overall": {"total": 0, "correct": 0, "pct": 0},
+                         "markets": {}, "measured": False}}
     try:
         import league_stats
         overall = league_stats.league_stat(league, days=7)
@@ -912,11 +924,149 @@ def _get_league_recent_performance(league: str) -> dict:
             rating = "unknown"
         summary = (f"Last 7d: {overall['pct']:.0f}% ({overall['correct']}/{overall['n']}, "
                    f"{edge:+.0f}pt vs base)" + (f" | {' '.join(parts)}" if parts else ""))
-        return {"overall": {"total": overall["n"], "correct": overall["correct"],
-                            "pct": overall["pct"], "edge_pts": edge},
-                "markets": markets, "rating": rating, "summary": summary}
+        result = {"overall": {"total": overall["n"], "correct": overall["correct"],
+                              "pct": overall["pct"], "edge_pts": edge},
+                  "markets": markets, "rating": rating, "summary": summary}
+        # Forebet's OWN pick accuracy over the same window, for a like-for-like
+        # model-vs-Forebet comparison (and to see where Forebet is the better
+        # source).  Never invents a number: unmeasured stays n=0.
+        result["forebet"] = _get_forebet_recent_performance(league)
+        fb_ov = result["forebet"].get("overall", {})
+        if result["forebet"].get("measured") and fb_ov.get("total", 0) > 0:
+            result["forebet"]["model_vs_forebet_pts"] = (
+                fb_ov["pct"] - result["overall"]["pct"])
+        return result
     except Exception:
         return dict(empty, summary="Error loading data")
+
+
+def _get_forebet_recent_performance(league: str, days: int = 7) -> dict:
+    """Forebet's own pick accuracy (last N days) for one exact competition.
+
+    Mirrors `_get_league_recent_performance`'s model series but scores
+    Forebet's independent prediction.  Returns overall + per-market, plus
+    `model_vs_forebet_pts` (Forebet pct − model pct; negative = model better).
+    Unmeasured stays n=0; thin samples are flagged, never padded.
+    """
+    empty = {"overall": {"total": 0, "correct": 0, "pct": 0},
+             "markets": {}, "measured": False}
+    try:
+        import league_stats
+        overall = league_stats.forebet_stat(league, days=days)
+        if not overall["n"]:
+            return empty
+        markets = {}
+        for mk in ("1X2", "O/U", "BTTS"):
+            st = league_stats.forebet_stat(league, market=mk, days=days)
+            if not st["n"]:
+                continue
+            markets[mk] = {"total": st["n"], "correct": st["correct"], "pct": st["pct"]}
+        return {"overall": {"total": overall["n"], "correct": overall["correct"],
+                            "pct": overall["pct"]},
+                "markets": markets, "measured": True}
+    except Exception:
+        return empty
+
+
+def _source_stat_text(stat: dict) -> str:
+    """`pct(correct/total)` or `—(0/0)` when that source has no measured rows."""
+    if not stat or not stat.get("measured") or not stat.get("total", 0):
+        return "—(0/0)"
+    return f'{stat["pct"]:.0f}%({stat["correct"]}/{stat["total"]})'
+
+
+def _recent_1x2_source_performance(league: str, source: str, days: int = 7) -> dict:
+    """Per-league recent 1X2 accuracy for one independent prediction source."""
+    return _recent_source_performance(league, source, market="1X2", days=days)
+
+
+def _recent_source_performance(league: str, source: str, market: str = "1X2",
+                               days: int = 7) -> dict:
+    """Per-league recent 1X2/O/U accuracy for one independent prediction source.
+
+    Series are deliberately not combined. Sources are `probability-model`
+    (Forebet probabilities; `forebet_prob_*`, falling back to `forebet_*_pct`,
+    `forebet_over25_pct`) and `ml-model` (`ml_prob_*`, `ml_prob_over/under`).
+    O/U scores Over/Under 2.5. Exact-competition keying uses
+    `league_stats.league_aliases`. Unmeasured stays n=0; nothing is padded.
+    `_fixture_key` collapses duplicate URLs for the same fixture.
+    """
+    empty = {"total": 0, "correct": 0, "pct": 0.0, "measured": False, "market": market}
+    try:
+        import league_stats
+        from database import get_db
+        aliases = set(league_stats.league_aliases(league))
+        if not aliases:
+            return empty
+        conn = get_db()
+        rows = conn.execute(
+            "SELECT id, league, forebet_url, created_at, "
+            "actual_home_goals, actual_away_goals, actual_result, "
+            "forebet_pred, forebet_prob_home, forebet_prob_draw, forebet_prob_away, "
+            "forebet_home_pct, forebet_draw_pct, forebet_away_pct, forebet_over25_pct, "
+            "ml_prob_home, ml_prob_draw, ml_prob_away, ml_prob_over, ml_prob_under "
+            "FROM matches "
+            "WHERE actual_home_goals IS NOT NULL AND actual_away_goals IS NOT NULL "
+            "AND created_at >= datetime('now', ?)",
+            (f"-{int(days)} days",),
+        ).fetchall()
+        conn.close()
+    except Exception:
+        return empty
+
+    n = 0
+    correct = 0
+    seen = set()
+    for r in rows:
+        if not (set(league_stats.league_aliases(r["league"])) & aliases):
+            continue
+        fixture = league_stats._fixture_key(r["id"], r["forebet_url"])
+        if fixture in seen:
+            continue
+        hg = r["actual_home_goals"]
+        ag = r["actual_away_goals"]
+        total_goals = hg + ag
+        actual_1x2 = "H" if hg > ag else "A" if hg < ag else "D"
+        actual_ou = total_goals > 2.5
+        if source in ("probability-model", "forebet-model"):
+            if market == "1X2":
+                home = r["forebet_prob_home"] if r["forebet_prob_home"] is not None else r["forebet_home_pct"]
+                draw = r["forebet_prob_draw"] if r["forebet_prob_draw"] is not None else r["forebet_draw_pct"]
+                away = r["forebet_prob_away"] if r["forebet_prob_away"] is not None else r["forebet_away_pct"]
+                pred_1x2 = _top_1x2_code(home, draw, away)
+                ok = pred_1x2 == actual_1x2 if pred_1x2 is not None else None
+            elif market == "O/U":
+                if r["forebet_over25_pct"] is None:
+                    ok = None
+                else:
+                    pred_ou = r["forebet_over25_pct"] > 50
+                    ok = pred_ou == actual_ou
+            else:
+                ok = None
+        elif source == "ml-model":
+            if market == "1X2":
+                pred_1x2 = _top_1x2_code(r["ml_prob_home"], r["ml_prob_draw"], r["ml_prob_away"])
+                ok = pred_1x2 == actual_1x2 if pred_1x2 is not None else None
+            elif market == "O/U":
+                if r["ml_prob_over"] is None:
+                    ok = None
+                else:
+                    under = r["ml_prob_under"] if r["ml_prob_under"] is not None else 1.0 - r["ml_prob_over"]
+                    pred_ou = r["ml_prob_over"] > under
+                    ok = pred_ou == actual_ou
+            else:
+                ok = None
+        else:
+            ok = None
+        if ok is None:
+            continue
+        seen.add(fixture)
+        n += 1
+        correct += 1 if ok else 0
+    if not n:
+        return empty
+    return {"total": n, "correct": correct, "pct": round(100.0 * correct / n, 1),
+            "measured": True, "market": market}
 
 
 def _get_league_market_accuracy(league: str, market: str) -> dict:
@@ -1289,11 +1439,27 @@ def _kelly_interpretation(kelly_pct: float) -> str:
     return "Very strong edge — max stake (5% cap)"
 
 
-def _auto_calibrate_thresholds():
+_CALIBRATED_ONCE = False
+
+
+def _auto_calibrate_thresholds(force: bool = False):
     """Load calibration data from DB and conservatively adjust thresholds,
     per market.  Requires sufficient sample size and only tightens (raises)
     thresholds when overconfidence is detected — never loosens with small
-    samples."""
+    samples.
+
+    Runs at most once per process.  Previously this rescanned ~60k
+    ``calibration_log`` rows *and* re-applied the tightening step on **every
+    match**, so per-link it cost ~115ms x N and ratcheted thresholds ever
+    tighter across a slate (order-dependent).  The calibration inputs don't
+    change during a run, so once-per-process matches the intended semantics
+    (``backtest.py`` already no-ops it after a single call).  ``force=True``
+    re-runs it.  Nothing in the calibration output depends on per-match data,
+    so hoisting it out of the per-link loop changes no per-match inputs.
+    """
+    global _CALIBRATED_ONCE
+    if _CALIBRATED_ONCE and not force:
+        return
     try:
         from database import get_db
         conn = get_db()
@@ -1367,6 +1533,7 @@ def _auto_calibrate_thresholds():
         if adjusted:
             print(f"[calibrate] Thresholds tightened from {total_pool} calibration records ({adjusted} changes)",
                   file=sys.stderr, flush=True)
+        _CALIBRATED_ONCE = True
     except Exception as e:
         print(f"[calibrate] Could not auto-calibrate: {e}", file=sys.stderr, flush=True)
 
@@ -1765,8 +1932,20 @@ def _cap_expected_goals(exp_h: float, exp_a: float, league_avg: float = 2.5) -> 
     return exp_h, exp_a
 
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=100000)
 def poisson_prob(goals: float, k: int) -> float:
-    """P(X = k) for Poisson(goals)."""
+    """P(X = k) for Poisson(goals).
+
+    Memoized: the 1X2/O-U builders re-ask the same (goals, k) pairs hundreds of
+    times per match (e.g. ``prob_home_win`` re-sums the away pmf for every home
+    score, and ``analyze_ml_only`` re-inverts ML probabilities over a ~2.5k-point
+    grid).  The value is a pure function of its arguments, so caching changes
+    nothing numerically but removes ~most of the ~370k ``poisson_prob`` calls a
+    single match triggers.
+    """
     import math
     return math.exp(-goals) * (goals ** k) / math.factorial(k)
 
@@ -1887,16 +2066,62 @@ def conv_label(score: int) -> str:
 
 
 def _load_ml_model():
-    """Lazy-load the trained ML model (auto-trains if needed)."""
+    """Lazy-load the trained ML model (auto-trains if needed).
+
+    Single-row inference on a handful of features does not benefit from
+    joblib's per-call worker pools; models are saved with ``n_jobs=-1`` which
+    spawns and tears down a pool on *every* ``predict_proba`` (~20 pools per
+    match).  Forcing ``n_jobs=1`` on the inference estimators cuts per-match
+    analysis time ~4-5x with byte-identical probabilities.
+    """
     global _ML_MODEL
     if _ML_MODEL is None:
         try:
             from ml_model import MLPredictor
             _ML_MODEL = MLPredictor.load(auto_train=True)
+            _force_inference_n_jobs_1(_ML_MODEL)
         except Exception as e:
             print(f"[ml] Failed to load ML model: {e}")
             _ML_MODEL = None
     return _ML_MODEL if _ML_MODEL and _ML_MODEL.is_trained else None
+
+
+_INFERENCE_MODEL_ATTRS = (
+    "rf_model_1x2", "gb_model_1x2", "xgb_model_1x2", "lgb_model_1x2",
+    "cal_rf_1x2", "cal_gb_1x2", "cal_xgb_1x2", "cal_lgb_1x2",
+    "rf_model_ou", "gb_model_ou", "xgb_model_ou", "lgb_model_ou",
+    "cal_rf_ou", "cal_gb_ou", "cal_xgb_ou", "cal_lgb_ou",
+    "rf_model_btts", "gb_model_btts", "xgb_model_btts", "lgb_model_btts",
+    "cal_rf_btts", "cal_gb_btts", "cal_xgb_btts", "cal_lgb_btts",
+    "lgb_model_ou15", "lgb_model_ou35", "cal_lgb_ou15", "cal_lgb_ou35",
+)
+
+
+def _force_inference_n_jobs_1(ml_model) -> None:
+    """Set n_jobs=1 on every inference estimator (and calibrated inners).
+
+    Parallelism only helps for large batches; for one-row inference it adds
+    pool spawn/teardown overhead and nested joblib contention.  Numerical
+    results are unchanged.  Best-effort: never raises.
+    """
+    def _one(obj):
+        if obj is None:
+            return
+        try:
+            obj.n_jobs = 1
+        except Exception:
+            pass
+        try:
+            obj.set_params(n_jobs=1)
+        except Exception:
+            pass
+        # CalibratedClassifierCV: calibrated_classifiers_[i].estimator
+        for c in (getattr(obj, "calibrated_classifiers_", None) or []):
+            _one(getattr(c, "estimator", None))
+        _one(getattr(obj, "estimator", None))
+
+    for name in _INFERENCE_MODEL_ATTRS:
+        _one(getattr(ml_model, name, None))
 
 
 def _get_dynamic_weights(league_key: str, market: str = "1X2"):
@@ -1906,6 +2131,50 @@ def _get_dynamic_weights(league_key: str, market: str = "1X2"):
         return get_dynamic_weights(league=league_key, market=market)
     except Exception:
         return None
+
+
+# Recent-7d Forebet-lead weighting.  Conservative on purpose (house rules:
+# ignore samples < MIN_SAMPLES; credibility-shrink; cap).  It can only RAISE
+# the `forebet` weight, never lower it, and only when Forebet is measurably
+# ahead in this exact competition over a sufficient recent sample.
+_RECENT_FB_MIN_SAMPLES = 25          # house floor (league_stats.MIN_SAMPLES)
+_RECENT_FB_CRED_K = 120.0            # empirical-Bayes shrinkage (league_stats.CREDIBILITY_K)
+_RECENT_FB_MAX_BOOST = 0.50          # +<=50% on the forebet weight
+
+
+def _apply_recent_forebet_lead(dynamic_weights, league_label: str,
+                               market: str = "1X2", days: int = 7):
+    """Boost `forebet` weight when Forebet's 7d pick beats ours in this league.
+
+    Compares Forebet's own accuracy vs our accuracy for the SAME exact
+    competition + market over the SAME window (`league_stats`).  A boost is
+    applied only if BOTH series have n >= _RECENT_FB_MIN_SAMPLES AND Forebet
+    is ahead; it is shrunk by n/(n+K) and capped.  Everything else passes
+    through unchanged; `ensemble_predict` re-normalises.  Never reduces the
+    forebet weight here.  Returns a copy; input is not mutated.
+    """
+    if not dynamic_weights:
+        return dynamic_weights   # no DB weights to adjust; leave market defaults
+    base = dict(dynamic_weights)
+    try:
+        import league_stats
+        window = int(days)
+        model = league_stats.market_stat(league_label, market, days=window)
+        forebet = league_stats.forebet_stat(league_label, market=market, days=window)
+        n_model = model.get("n", 0)
+        n_fb = forebet.get("n", 0)
+        n = min(n_model, n_fb)
+        if (n >= _RECENT_FB_MIN_SAMPLES and forebet.get("measured")
+                and model.get("measured")):
+            lead = forebet.get("pct", 0.0) - model.get("pct", 0.0)
+            if lead > 0:
+                shrink = (n / (n + _RECENT_FB_CRED_K)) * min(lead / 100.0, _RECENT_FB_MAX_BOOST)
+                boost = min(_RECENT_FB_MAX_BOOST, shrink)
+                cur = base.get("forebet", 0.25)
+                base["forebet"] = cur * (1.0 + boost)
+    except Exception:
+        pass
+    return base or None
 
 
 def _load_calibration_biases():
@@ -2791,12 +3060,19 @@ def compute_ml_odds(data: dict) -> dict:
     }
 
 
-def analyze_ml_only(data: dict, main_btts_yes: float = None) -> dict:
+def analyze_ml_only(data: dict, main_btts_yes: float = None,
+                    ml_pred: dict = None) -> dict:
     """Run a complete ML-only analysis pipeline with draw signal, form analysis,
     venue stats, and synthesis adjustments — independent of Forebet odds.
 
     main_btts_yes: the main model's blended BTTS-Yes probability, used to gate
     the ML model's BTTS Yes pick on two-model agreement (None = standalone).
+
+    ml_pred: optional precomputed ``MLPredictor.predict_from_row(data)`` output.
+    The caller (``analyze_from_data``) already obtains exactly this dict from
+    ``ensemble_predict``; reusing it avoids a second full ML inference per match
+    (the whole ``predict_from_row`` tree was previously run twice per match).
+    When None it is computed here, so standalone calls are unchanged.
 
     Returns a dict structured identically to analyze_from_data() output.
     """
@@ -2805,7 +3081,8 @@ def analyze_ml_only(data: dict, main_btts_yes: float = None) -> dict:
     if not ml_model:
         return {}
 
-    ml_pred = ml_model.predict_from_row(data)
+    if ml_pred is None:
+        ml_pred = ml_model.predict_from_row(data)
     ph = ml_pred.get("ml_prob_home", 0.33)
     pd = ml_pred.get("ml_prob_draw", 0.33)
     pa = ml_pred.get("ml_prob_away", 0.33)
@@ -3734,8 +4011,22 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
         import league_stats
         league_reliability, _league_grade = league_stats.reliability_factor(
             data.get("league", ""))
+        # Per-market damping: a competition can be reliable in 1X2 and
+        # measured-weak in O/U (or vice versa).  Where the exact
+        # competition+market has a measured grade (n >= MIN_SAMPLES) it
+        # decides; an unmeasured market keeps the league-wide factor so a
+        # thin O/U history in a strong league is not punished beyond today.
+        _rel_by_market = {}
+        for _mk in ("O/U", "BTTS"):
+            _mst = league_stats.market_stat(data.get("league", ""), _mk)
+            if _mst["grade"] != "unknown":
+                _rel_by_market[_mk] = (
+                    1.0 if _mst["grade"] in ("reliable", "at_base") else 0.7)
+            else:
+                _rel_by_market[_mk] = league_reliability
     except Exception:
         league_reliability, _league_grade = 0.7, "unknown"
+        _rel_by_market = {"O/U": 0.7, "BTTS": 0.7}
 
     # ── Load league-market accuracy for recent performance gating ──
     _league_mkt_acc = {}
@@ -3812,6 +4103,10 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
 
         # Get dynamic weights from DB (improvement 3)
         dynamic_weights = _get_dynamic_weights(league_key)
+        # Conservative recent-7d boost: where Forebet is measurably beating our
+        # own picks in THIS exact competition, lean a little harder on Forebet.
+        dynamic_weights = _apply_recent_forebet_lead(
+            dynamic_weights, data.get("league", ""), market="1X2", days=7)
 
         # Blend with ML model using market-specific weights
         ensemble = ensemble_predict(data, profile, ml_model, dynamic_weights=dynamic_weights, league=league_key, market="1X2")
@@ -4182,8 +4477,11 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
     # overconfidence buckets live (Paraguay Intermedia, Ecuador Serie A,
     # Kazakhstan...). Damp toward 0.5 like pipeline.py does — capping the
     # confidence label alone left the stated probability untouched.
-    if league_reliability < 1.0:
-        p_over = p_over * league_reliability + 0.5 * (1 - league_reliability)
+    # Per-market factor: a league measured weak *in O/U* is damped even when
+    # its pooled record looks fine, and a strong O/U record is not dragged
+    # down by an unrelated weak market.
+    if _rel_by_market["O/U"] < 1.0:
+        p_over = p_over * _rel_by_market["O/U"] + 0.5 * (1 - _rel_by_market["O/U"])
         p_under = 1.0 - p_over
 
     # ── Apply per-outcome isotonic calibration (improvement 13, revised) ──
@@ -4790,6 +5088,11 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
     ml_ou_signal = p_over  # ensemble-blended P(Over 2.5)
     _ml_line_signal = {2.5: ml_ou_signal}
     if _ml_from_ensemble:
+        # The 2.5 head is the primary O/U ensemble; expose it through the same
+        # per-line interface as 1.5/3.5 so every line is handled uniformly.
+        _s25 = _ml_from_ensemble.get("ml_prob_over25")
+        if _s25 is not None:
+            _ml_line_signal[2.5] = _s25
         _s15 = _ml_from_ensemble.get("ml_prob_over15")
         _s35 = _ml_from_ensemble.get("ml_prob_over35")
         if _s15 is not None:
@@ -4855,8 +5158,8 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
 
         # League-reliability damping: unreliable leagues over-predict goals,
         # so cap O/U confidence regardless of the model's certainty.
-        if league_reliability < 1.0:
-            _max_conf = "Medium" if league_reliability < 0.5 else "Medium-High"
+        if _rel_by_market["O/U"] < 1.0:
+            _max_conf = "Medium" if _rel_by_market["O/U"] < 0.5 else "Medium-High"
             if CONF_RANK.get(ou_conf, 99) < CONF_RANK[_max_conf]:
                 ou_conf = _max_conf
 
@@ -4976,8 +5279,8 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
         elif val_o_high > 0.18: high_conf = "Medium-High"
         elif val_o_high > 0.10: high_conf = "Medium"
         else: high_conf = "Low"
-        if league_reliability < 1.0:
-            _max_conf = "Medium" if league_reliability < 0.5 else "Medium-High"
+        if _rel_by_market["O/U"] < 1.0:
+            _max_conf = "Medium" if _rel_by_market["O/U"] < 0.5 else "Medium-High"
             if CONF_RANK.get(high_conf, 99) < CONF_RANK[_max_conf]:
                 high_conf = _max_conf
         if not _high_line_measured(f"Over {thresh}", high_conf):
@@ -5048,15 +5351,17 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
         p_btss = p_btss * 0.70 + _ml_btts_head * 0.30
         p_btn = 1.0 - p_btss
 
-    # ── League reliability damping on BTTS (same as O/U) ──
-    if league_reliability < 1.0:
-        p_btss = p_btss * league_reliability + 0.5 * (1 - league_reliability)
+    # ── League reliability damping on BTTS (per-market factor, same as O/U) ──
+    if _rel_by_market["BTTS"] < 1.0:
+        p_btss = p_btss * _rel_by_market["BTTS"] + 0.5 * (1 - _rel_by_market["BTTS"])
         p_btn = 1.0 - p_btss
 
     # ── BTTS Yes agreement: emit only where the ML model also leans Yes.
-    # Run the ML analysis once here and reuse the result at return, so the
-    # agreement check costs nothing beyond the single call per match.
-    _ml_agreement = analyze_ml_only(data, main_btts_yes=p_btss) if use_ml else None
+    # Reuse the ML prediction already produced by ensemble_predict
+    # (_ml_from_ensemble) instead of running predict_from_row a second time.
+    _ml_agreement = (analyze_ml_only(data, main_btts_yes=p_btss,
+                                     ml_pred=_ml_from_ensemble or None)
+                     if use_ml else None)
     _ml_btts_yes = _ml_btts_head
     if _ml_btts_yes is None and _ml_agreement:
         _ml_btts_yes = (((_ml_agreement.get("_ml_odds") or {}).get("ml_btts") or {})
@@ -5074,9 +5379,9 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
         elif vol >= 0.15 and btss_conf == "Near Certain": btss_conf = "High"
         if profile.get("avg_goals", 2.8) < 2.5 and btss_conf in ("Near Certain", "High"):
             btss_conf = "Medium-High"
-        # League-reliability damping (same logic as O/U)
-        if league_reliability < 1.0:
-            _max_conf = "Medium" if league_reliability < 0.5 else "Medium-High"
+        # League-reliability damping (same logic as O/U, per-market factor)
+        if _rel_by_market["BTTS"] < 1.0:
+            _max_conf = "Medium" if _rel_by_market["BTTS"] < 0.5 else "Medium-High"
             if CONF_RANK.get(btss_conf, 99) < CONF_RANK[_max_conf]:
                 btss_conf = _max_conf
         btss_reason = f"blended {p_btss:.0%}y/{p_btn:.0%}n"
@@ -5123,8 +5428,8 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
                     elif _flip_val > 0.18: _c["confidence"] = "Medium-High"
                     elif _flip_val > 0.10: _c["confidence"] = "Medium"
                     else: _c["confidence"] = "Low"
-                    if league_reliability < 1.0:
-                        _max_conf = "Medium" if league_reliability < 0.5 else "Medium-High"
+                    if _rel_by_market["O/U"] < 1.0:
+                        _max_conf = "Medium" if _rel_by_market["O/U"] < 0.5 else "Medium-High"
                         if CONF_RANK.get(_c["confidence"], 99) < CONF_RANK[_max_conf]:
                             _c["confidence"] = _max_conf
                     _c["rank"] = CONF_RANK.get(_c["confidence"], 99)
@@ -5419,6 +5724,26 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
         warnings.append(("🚩 " if _rf["severity"] == "critical" else "") + _rf["msg"])
     for _fix in (data.get("stat_fixes") or []):
         warnings.append(f"Stat corrected: {_fix}")
+
+    # ── Reserve-side flag, name-based ──
+    # match_context only knows about reserve sides when a context row was
+    # scraped; the team names themselves are always available, so a B-team
+    # fixture is flagged on every report surface (card view, terminal, slip)
+    # instead of slipping through when context is missing.
+    try:
+        from reserve_filter import reserve_reason as _reserve_reason
+        _res = _reserve_reason(data.get("home_team", ""),
+                               data.get("away_team", ""))
+        if _res:
+            _res_team, _res_side = _res
+            warnings.append(
+                f"🚩 Reserve side: {_res_team} ({_res_side}) — "
+                "model inputs describe senior-team football")
+            reasoning.append(
+                f"🚩 RESERVE: {_res_team} is the {_res_side} reserve/second "
+                "team — picks on this fixture are not bettable")
+    except Exception:
+        pass
 
     # ── Transitive common-opponent display ──
     if _trans_analysis and _trans_analysis["reasoning"]:
@@ -6554,6 +6879,9 @@ def _write_html(results, all_urls, compare_forebet, high_only,
         exp_away = f"{ea:.2f}" if ea is not None else ""
         exp_total = f"{eh + ea:.2f}" if eh is not None and ea is not None else ""
         
+        # ML analysis is reused by the panel and picks table below.
+        _ml = r.get("_ml_analysis")
+
         # Model comparison badge — compare like with like, not primary picks
         # from unrelated markets (see _model_comparison_badge).
         _compare_badge = _model_comparison_badge(r, _c)
@@ -6564,23 +6892,53 @@ def _write_html(results, all_urls, compare_forebet, high_only,
         else:
             _veto_badge = ""
 
-        # Combined summary banner — league form and 1X2 source agreement in one
-        # line, so "🔥 League (7d) ... 🤝 Forebet agrees ... Models agree ..."
-        # reads as a single status strip rather than three separate pills.
+        # Combined summary banner. Success rates are never pooled across sources:
+        # Forebet predictions, Forebet probability model and ML-only model each
+        # get their own segment, followed by the independent 1X2 agreement tier.
         _banner_bits = []
-        _lr = r.get("league_recent", {})
-        if _lr and _lr.get("overall", {}).get("total", 0) > 0:
-            _rating = _lr.get("rating", "unknown")
-            _lr_icon = {"hot": "🔥", "warm": "~", "cold": "❄"}.get(_rating, "?")
-            _lr_color = {"hot": "#86efac", "warm": "#fde68a",
-                         "cold": "#fca5a5"}.get(_rating, "#cbd5e1")
-            _ov = _lr["overall"]
-            _mk_parts = "".join(f" | {mk} {mv['pct']:.0f}%({mv['correct']}/{mv['total']})"
-                                for mk, mv in _lr.get("markets", {}).items())
+        _lr = r.get("league_recent", {}) or {}
+        _ov = _lr.get("overall", {})
+        _league_name = r.get("league", "")
+
+        # Forebet's displayed call over the same 7d window. Per-market splits
+        # remain inside this source; they are not merged with Forebet probabilities.
+        _fb = _lr.get("forebet", {})
+        _fb_ov = _fb.get("overall", {})
+        if _fb.get("measured") and _fb_ov.get("total", 0) > 0:
+            _fb_mk = "".join(f" | {mk} {mv['pct']:.0f}%({mv['correct']}/{mv['total']})"
+                             for mk, mv in _fb.get("markets", {}).items())
+            _lead = None
+            _lead_text = ""
+            if _ov.get("total", 0) > 0:
+                _lead = _fb_ov["pct"] - _ov["pct"]
+                _lead_text = f' &middot; {_lead:+.0f}pt vs model'
+            _thin = " (thin)" if _fb_ov["total"] < 25 else ""
+            _fb_color = ("#86efac" if _lead is not None and _lead > 1 else
+                         "#fca5a5" if _lead is not None and _lead < -1 else "#cbd5e1")
             _banner_bits.append(
-                f'<span style="color:{_lr_color};">{_lr_icon} League (7d): '
-                f'<strong>{_ov["pct"]:.0f}%</strong> ({_ov["correct"]}/{_ov["total"]})'
-                f'{_mk_parts}</span>')
+                f'<span class="summary-segment" data-source="forebet-calls" '
+                f'style="color:{_fb_color};background:rgba(59,130,246,0.12);padding:2px 8px;border-radius:4px;">'
+                f'Forebet calls (7d): '
+                f'<strong>{_fb_ov["pct"]:.0f}%</strong> ({_fb_ov["correct"]}/{_fb_ov["total"]})'
+                f'{_fb_mk}{_lead_text}{_thin}</span>')
+
+        _fb_model_1x2 = _recent_source_performance(_league_name, "probability-model", market="1X2")
+        _fb_model_ou = _recent_source_performance(_league_name, "probability-model", market="O/U")
+        if _fb_model_1x2.get("measured") or _fb_model_ou.get("measured"):
+            _banner_bits.append(
+                '<span class="summary-segment" data-source="probability-model" '
+                'style="color:#cbd5e1;background:rgba(14,165,233,0.12);padding:2px 8px;border-radius:4px;">'
+                'Probability model (7d): '
+                f'1X2 {_source_stat_text(_fb_model_1x2)} | O/U {_source_stat_text(_fb_model_ou)}</span>')
+
+        _ml_model_1x2 = _recent_source_performance(_league_name, "ml-model", market="1X2")
+        _ml_model_ou = _recent_source_performance(_league_name, "ml-model", market="O/U")
+        if _ml_model_1x2.get("measured") or _ml_model_ou.get("measured"):
+            _banner_bits.append(
+                '<span class="summary-segment" data-source="ml-model" '
+                'style="color:#c4b5fd;background:rgba(124,58,237,0.14);padding:2px 8px;border-radius:4px;">'
+                'ML model (7d): '
+                f'1X2 {_source_stat_text(_ml_model_1x2)} | O/U {_source_stat_text(_ml_model_ou)}</span>')
         # "Forebet agrees" here means all three sources; the model agreement is
         # printed beside it (see _three_way_1x2_text).
         _tw = _three_way_1x2(r)
@@ -6589,7 +6947,10 @@ def _write_html(results, all_urls, compare_forebet, high_only,
                         "models" if _tw["models_agree"] else
                         "none" if _tw["fb"] else "unknown")
         if _agree_text:
-            _banner_bits.append(_agree_text)
+            _banner_bits.append(
+                f'<span class="summary-segment" data-source="agreement" '
+                f'style="background:rgba(30,41,59,0.85);padding:2px 8px;border-radius:4px;">'
+                f'{_agree_text}</span>')
         summary_banner_html = ""
         if _banner_bits:
             summary_banner_html = (
@@ -6599,6 +6960,12 @@ def _write_html(results, all_urls, compare_forebet, high_only,
                 'background:#1e293b;margin-bottom:8px;">'
                 + '<span style="color:#64748b;"> | </span>'.join(_banner_bits)
                 + '</div>')
+
+        # Base-rate verdict, machine-readable so filters never have to match
+        # display text ("✓ Above base rate") that may be reworded.
+        _ld = r.get("league_difficulty") or {}
+        _above_base = 1 if _ld.get("grade") == "reliable" else 0
+        _base_edge = _ld.get("edge_pts", 0)
 
         # Draw-risk cap is surfaced in the card, not just buried in reasoning.
         _draw_risk_badge = ""
@@ -6623,7 +6990,7 @@ def _write_html(results, all_urls, compare_forebet, high_only,
                 _res_s = _pick_result(p, r) if has_result_h else ""
                 _ml_picks_html += f'<tr><td>{p["market"]}</td><td>{p["pick"]}</td><td>{_mp_s}</td><td>{_dv_s}</td>{_res_s}</tr>\n'
 
-        rows.append(f"""<div class="card" data-match-id="{r.get('match_id', '')}" data-exp-home="{exp_home}" data-exp-away="{exp_away}" data-exp-total="{exp_total}" data-market="{r['market']}" data-pick="{r['pick']}" data-date="{r.get('date', '')}" data-time="{r.get('time', '')}" data-draw-risk="{1 if r.get('_draw_risk_capped') else 0}" data-p-draw="{r.get('_p_draw', '')}" style="border-left: 4px solid {_c(r['confidence'])};">
+        rows.append(f"""<div class="card" data-match-id="{r.get('match_id', '')}" data-exp-home="{exp_home}" data-exp-away="{exp_away}" data-exp-total="{exp_total}" data-market="{r['market']}" data-pick="{r['pick']}" data-date="{r.get('date', '')}" data-time="{r.get('time', '')}" data-above-base="{_above_base}" data-base-edge="{_base_edge}" data-draw-risk="{1 if r.get('_draw_risk_capped') else 0}" data-p-draw="{r.get('_p_draw', '')}" style="border-left: 4px solid {_c(r['confidence'])};">
 <div class="card-header">
   <span class="teams">{r['home']} vs {r['away']}</span>
   <span class="conf-badge" style="background:{_c(r['confidence'])}">{_star(r['confidence'])} {r['confidence']}</span>
@@ -6933,6 +7300,17 @@ function applyFilters() {{
     except Exception as _pe:
         log(f"Reliable picks report skipped: {_pe}")
 
+    # The live progress view has served its purpose once a completed report
+    # exists.  Deleting it here means an interrupted run leaves at most one
+    # clearly-labelled progress.html behind, never a directory of partial
+    # picks_<ts>.html snapshots.
+    if _primary:
+        for _stale in ("progress.html", "progress_slip.html"):
+            try:
+                (pred_dir / _stale).unlink()
+            except FileNotFoundError:
+                pass
+
     # ── Card-format output ──
     # The classic full view: every fixture as a card with filters, confidence
     # and reasoning. A slate run writes predictions/latest_<timestamp>.html (a
@@ -6956,6 +7334,10 @@ function applyFilters() {{
             _bspec.loader.exec_module(_bmod)
             _bcard = _bmod.build_card(filtered)
             _ticket_status = _bmod.card_match_status(_bcard)
+            try:
+                _bmod._log_kelly(_bcard.get("value_picks") or [])
+            except Exception:
+                pass
             bettor_path = stamped_path(pred_dir / "bettor.html")
             bettor_path.write_text(_bmod.render_card_html(_bcard))
             log(f"Bettor's card report: {bettor_path.resolve()} "
@@ -7004,9 +7386,28 @@ function applyFilters() {{
                 _bline += f" · total stake {_est:.1f}%"
             print(_bline + ")")
 
+    def _write_run_index(picks_path=picks_path, card=card_path):
+        """Link the four reports this run actually wrote, not the newest files.
+
+        ``write_report`` no longer repoints the index on every progress write,
+        so this is the one place the entry page is updated.  Passing explicit
+        paths keeps picks/latest/bettor/slip from different runs from being
+        mixed on the index.
+        """
+        if not _primary or not picks_path:
+            return
+        try:
+            import reliable_report as _rr
+            _rr.write_index(pred_dir, picks=picks_path, card=card_path,
+                            bettor=bettor_path,
+                            slip=_rr.slip_path_for(picks_path))
+        except Exception as _ie:
+            log(f"Index update skipped: {_ie}")
+
     # Single-link run: team card + picks + bettor are written; stop here so
     # latest_<ts>.html and the other angle reports are never touched.
     if _primary and _save_to:
+        _write_run_index(picks_path=picks_path, card=card_path)
         if picks_path:
             webbrowser.open(str(picks_path.resolve()))
         if bettor_path:
@@ -7034,6 +7435,7 @@ function applyFilters() {{
             print(f"→ predictions/{card_path.name}  ({len(results)} match"
                   f"{'es' if len(results) != 1 else ''}, full card view)")
         _print_bettor_line()
+        _write_run_index(picks_path=picks_path, card=card_path)
         return card_path or picks_path, None, None, None, None
 
     # ── Legacy angle reports (opt-in via --all-reports) ──
@@ -7116,6 +7518,7 @@ function applyFilters() {{
     if banker_path:
         print(f"→ predictions/{banker_path.name}  ({len(banker_results)} highest-probability-of-success matches)")
     _print_bettor_line()
+    _write_run_index(picks_path=picks_path, card=card_path)
 
     return report_path, yellow_path, consistent_path, high80_path, banker_path
 
@@ -7948,7 +8351,8 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
                             high_success_top: int = 0,
                             high_success_reliable_only: bool = False,
                             high_success_min_market_accuracy: float = 0.0,
-                            high_success_min_market_matches: int = 5):
+                            high_success_min_market_matches: int = 5,
+                            write_high_success: bool = False):
     """Read Forebet links, scrape, analyze, store, and output predictions."""
     urls = _read_links_file(links_path)
 
@@ -7963,10 +8367,17 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
 
     log(f"Processing {len(match_urls)} Forebet match links...\n")
 
-    # Scrape injuries page once (shared across all matches)
+    # Scrape injuries page ONCE per run (shared across all matches) — not once
+    # per link.  A single request pulls every team's injury/suspension list;
+    # per-team summaries are then derived locally.  Failure is non-fatal:
+    # injury data is an optional signal, never a reason to abort the slate.
     from forebet_scraper import scrape_injuries, get_team_injury_summary
     log("Scraping injury data...")
-    injuries = scrape_injuries()
+    try:
+        injuries = scrape_injuries()
+    except Exception as exc:
+        injuries = {}
+        log(f"  Injury scrape failed ({exc}); continuing without it")
     if injuries:
         log(f"  Found injury data for {len(injuries)} teams")
     else:
@@ -8014,14 +8425,15 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
             )
 
     def _publish_progress(done: int, total: int) -> None:
-        """Refresh the one canonical report mid-run so there is always
-        something to open.
+        """Refresh one live report mid-run, in place.
 
-        A 946-match weekday slate takes ~20 minutes. Writing batch_NNN.html
-        files solved that wait by creating a directory of near-duplicate
-        reports; refreshing predictions/picks_<timestamp>.html in place solves it without
-        adding a single file. The report is rewritten wholesale each time, so
-        it is always a consistent snapshot rather than an append.
+        A 1,521-match slate can take hours, so the report is rewritten every
+        50 matches.  It must be the *same* file each time: calling
+        ``write_report`` with a fresh stamp here left a partial
+        ``picks_<ts>.html`` + ``slip_<ts>.html`` pair every 50 matches (~60
+        files for one slate), each a different half-finished snapshot, and
+        repointed ``index.html`` at the newest one.  ``progress.html`` is
+        overwritten in place and removed once the completed report is written.
         """
         if not results or single_link or json_out:
             return
@@ -8031,13 +8443,13 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
             # doing that on every 50-match publish would re-audit ~20 times a
             # run. The final report is the one that may rebuild.
             _rr.write_report(
-                results, _pred_dir / "picks.html",
+                results, _pred_dir / "progress.html",
                 label=f"{done}/{total} done",
                 source=f"{len(results)} of {total} matches predicted so far",
-                auto_rebuild=False)
+                auto_rebuild=False, stamp=False)
             rows = _rr.build_rows(results, _rr.load_ledger())
             n_ok = sum(1 for r in rows if r["tier"] == _rr.TIER_RELIABLE)
-            log(f"  ✓ picks.html updated ({done}/{total} matches, "
+            log(f"  ✓ progress.html updated ({done}/{total} matches, "
                 f"{n_ok} cleared the gate) — open it now, it keeps refreshing")
         except Exception as exc:
             log(f"  [progress report skipped: {exc}]")
@@ -8064,16 +8476,24 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
         if injuries:
             _hs = get_team_injury_summary(injuries, home_team) or {}
             _as = get_team_injury_summary(injuries, away_team) or {}
-            _inj_map = {
-                "home": {"total_injured", "forwards_out", "midfielders_out",
-                         "defenders_out", "keepers_out", "key_players_out", "suspended"},
-                "away": {"total_injured", "forwards_out", "midfielders_out",
-                         "defenders_out", "keepers_out", "key_players_out", "suspended"},
-            }
-            for _side, _fields in _inj_map.items():
+            # source key in get_team_injury_summary -> key read by
+            # _injury_goal_adjustment.  `total_injured` must land on
+            # `<side>_injured_total`; writing `<side>_total_injured` (as before)
+            # left _injury_goal_adjustment's `prefix_injured_total` check at 0,
+            # so the role-weighted adjustment never fired.
+            _inj_fields = (
+                ("total_injured", "injured_total"),
+                ("forwards_out", "forwards_out"),
+                ("midfielders_out", "midfielders_out"),
+                ("defenders_out", "defenders_out"),
+                ("keepers_out", "keepers_out"),
+                ("key_players_out", "key_players_out"),
+                ("suspended", "suspended"),
+            )
+            for _side in ("home", "away"):
                 _s = _hs if _side == "home" else _as
-                for _f in _fields:
-                    data[f"{_side}_{_f}"] = _s.get(_f, 0)
+                for _src, _dst in _inj_fields:
+                    data[f"{_side}_{_dst}"] = _s.get(_src, 0)
 
         # Analyze. `--analysis pipeline` swaps in the seven-step pipeline that
         # used to live in predict2.py; its return dict carries the same contract
@@ -8188,6 +8608,8 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
             "ml_prob_home": ml_pred.get("ml_prob_home") if ml_pred else None,
             "ml_prob_draw": ml_pred.get("ml_prob_draw") if ml_pred else None,
             "ml_prob_away": ml_pred.get("ml_prob_away") if ml_pred else None,
+            "ml_prob_over": ml_pred.get("ml_prob_over") if ml_pred else None,
+            "ml_prob_under": ml_pred.get("ml_prob_under") if ml_pred else None,
             # Injury data (map summary keys → DB column names)
             "home_injured_total": home_summary.get("total_injured", 0),
             "home_forwards_out": home_summary.get("forwards_out", 0),
@@ -8516,9 +8938,9 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
         )
     )
     high_sr_path = None
-    if high_sr_results:
+    if high_sr_results and write_high_success:
         high_sr_path = Path(__file__).parent / "predictions" / "highestsuccess.html"
-        suffix_bits = [f">={min_acc:g}%", f"n>={min_n}"]
+        suffix_bits = [f">={min_score:g}%", f"n>={min_n}"]
         if top_n > 0:
             suffix_bits.append(f"top {top_n} leagues")
         if min_mkt_acc > 0:
@@ -8531,7 +8953,7 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
         log(f"High-success-rate leagues report: {high_sr_path.resolve()} "
             f"({len(high_sr_results)} matches from {len(high_sr_leagues)} leagues)")
         print(f"→ predictions/{high_sr_path.name}  ({len(high_sr_results)} matches "
-              f"from {len(high_sr_leagues)} leagues with >={min_acc:g}% historical accuracy, n>={min_n}"
+              f"from {len(high_sr_leagues)} leagues with >={min_score:g}% base-relative score, n>={min_n}"
               + (f", top {top_n} leagues" if top_n > 0 else "")
               + (f", market >={min_mkt_acc:g}% n>={min_mkt_n}" if min_mkt_acc > 0 else "")
               + (", RELIABLE/WATCH only" if high_success_reliable_only else "") + ")")
@@ -8582,7 +9004,7 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
                 "padding:14px 16px;margin:12px 0 18px;'>"
                 "<div style='font-weight:700;color:#86efac;margin-bottom:8px;'>"
                 f"High success rate leagues: {len(high_sr_leagues)} leagues, {len(high_sr_results)} matches"
-                f" (threshold >={min_acc:g}%, n>={min_n}"
+                f" (threshold >={min_score:g}%, n>={min_n}"
                 + (f", top {top_n}" if top_n > 0 else "")
                 + (f", market >={min_mkt_acc:g}% n>={min_mkt_n}" if min_mkt_acc > 0 else "")
                 + (", RELIABLE/WATCH only" if high_success_reliable_only else "")
@@ -8610,8 +9032,14 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
             webbrowser.open(str(high_sr_path.resolve()))
         except Exception:
             pass
+    elif not write_high_success:
+        # Measured on a walk-forward holdout: the hot-league filter scored
+        # +1.1pt base-relative over taking every 1X2 pick (SE ~2.4pt), so it
+        # is not a measured edge -- it is another card view over the same
+        # picks.  Opt in with --high-success when you want it.
+        log("High-success-rate report not written (opt-in: --high-success).")
     else:
-        reason = f">={min_acc:g}% historical accuracy (n>={min_n})"
+        reason = f">={min_score:g}% base-relative score (n>={min_n})"
         if top_n > 0:
             reason += f", top {top_n} leagues"
         if min_mkt_acc > 0:
@@ -9122,6 +9550,7 @@ Options:
     parser.add_argument("--no-ml", "--classic", action="store_true", help="Disable ML-enhanced prediction (use classic model)")
     parser.add_argument("--train-weights", action="store_true", help="Train ensemble weights from historical predictions")
     parser.add_argument("--today", action="store_true", help="Fetch today's upcoming matches per league and write links/today.html")
+    parser.add_argument("--tomorrow", action="store_true", help="Fetch tomorrow's upcoming matches per league and write links/tomorrow.html")
     parser.add_argument("--weekday", action="store_true", help="Fetch all Mon–Fri matches and write links/weekday.html (AJAX per day, league-page fallback)")
     parser.add_argument("--weekend", action="store_true", help="Fetch all Sat–Sun matches and write links/weekend.html (AJAX per day, league-page fallback)")
     parser.add_argument("--days", type=int, default=1, metavar="N",
@@ -9145,6 +9574,11 @@ Options:
                              "consistent/high80/bankers + batch files). Off by "
                              "default; every run already writes the timestamped "
                              "picks/<ts>.html report, the card view and bettor card")
+    parser.add_argument("--high-success", action="store_true",
+                        help="Also write the high-success-rate-leagues card view. "
+                             "Off by default: on a walk-forward holdout its picks "
+                             "scored only +1.1pt base-relative over taking every "
+                             "1X2 pick (SE ~2.4pt), so it is not a measured edge.")
     parser.add_argument("--high-success-min-accuracy", type=float, default=60.0,
                         help="Minimum base-relative reliability score (%%) for a "
                              "match to enter the high-success-rate report. 50 = "
@@ -9335,6 +9769,17 @@ Options:
             min_league_matches=args.min_league_matches)
         return
 
+    if args.tomorrow:
+        # Fetch tomorrow's matches by calling fetch_today_links with days=1
+        # but redirect to links/tomorrow.html
+        fetch_today_links(
+            out_file=args.out or "links/tomorrow.html",
+            days=1,
+            high_leagues=args.high_leagues,
+            min_league_accuracy=args.min_league_accuracy,
+            min_league_matches=args.min_league_matches)
+        return
+
     if args.weekday:
         fetch_weekday_links(out_file=args.out)
         return
@@ -9398,6 +9843,7 @@ Options:
                 high_success_reliable_only=args.high_success_reliable_only,
                 high_success_min_market_accuracy=args.high_success_min_market_accuracy,
                 high_success_min_market_matches=args.high_success_min_market_matches,
+                write_high_success=args.high_success,
             )
             os.unlink(tmp_path)
         else:
@@ -9417,6 +9863,7 @@ Options:
                 high_success_reliable_only=args.high_success_reliable_only,
                 high_success_min_market_accuracy=args.high_success_min_market_accuracy,
                 high_success_min_market_matches=args.high_success_min_market_matches,
+                write_high_success=args.high_success,
             )
     else:
         parser.print_help()

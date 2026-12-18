@@ -21,6 +21,8 @@ Supporting toolbox (stdlib, read-only on `history.db`):
 .venv/bin/python scripts/bettor.py research <slip.txt>            # web-check agenda + evidence skeletons
 .venv/bin/python scripts/bettor.py research <slip.txt> --apply    # merge evidence → re-priced verdict
 .venv/bin/python scripts/bettor.py learn            # bias analysis + ML retrain
+.venv/bin/python scripts/bettor.py settle           # resolve kelly_log rows whose matches finished
+.venv/bin/python scripts/backfill_pages.py          # resumable: re-read Forebet pages to fill HT scores + repair scrambled odds
 .venv/bin/python scripts/audit_league_reliability.py [predictions/report.html]  # per-league diagnosis
 .venv/bin/python scripts/analyze_selections.py <selections.txt>       # settle pasted picks by real market + reserve gate
 ```
@@ -43,6 +45,14 @@ pools of **scored picks**, not 1,883 games; those labels are gone. Run
 `scripts/audit_league_reliability.py` to get one row per previously warned
 competition: its old pooled warning, exact stats, failure class and correction.
 
+**League damping is per-market, not pooled.** `predict.py` computes
+`league_stats.market_stat` for O/U and BTTS separately: a measured
+`reliable`/`at_base` grade earns factor 1.0, a measured `weak` grade 0.7, and
+an unmeasured market (n < 25) falls back to the league-wide factor — the same
+0.7/1.0 rule `reliability_factor` applies. A competition weak only in goals
+markets is now damped there without dragging down its 1X2 record, and a
+strong O/U record is no longer suppressed by an unrelated weak market.
+
 **Two house gates keep the worst-priced legs off the ticket** (both stay
 visible in the card's candidate list, annotated, never staked):
 reserve/second-team fixtures are never bet, and a leg whose
@@ -61,21 +71,43 @@ Roman numeral in their official name (e.g. Willem II) are allow-listed in
 `_SENIOR_CLUB_ALLOW` so they are not wrongly flagged; genuine reserve sides
 (Juventus II, KRC Genk II, Zenit-2) still get blocked.
 
-## Report Files: `predictions/picks_<timestamp>.html` + card view + bettor card
+## Report Files: `predictions/picks_<timestamp>.html` + card view + bettor card + slip
 
-A prediction run writes **three** HTML files:
+A prediction run writes **four** HTML files:
 
-| File | What it is |
-|------|------------|
-| `predictions/picks_<YYYYmmdd_HHMMSS>.html` | The gated report (see below) — the one to read |
-| `predictions/latest_<YYYYmmdd_HHMMSS>.html` (slate) or `predictions/<Team>_<YYYYmmdd_HHMMSS>.html` (single match) | The classic card view: every fixture as a card with confidence, reasoning and filters |
-| `predictions/bettor_<YYYYmmdd_HHMMSS>.html` | The staking card: de-vigged edge, EV%, Quarter-Kelly stakes |
+| File | What it is | Measured on resolved history |
+|------|------------|------------------------------|
+| `predictions/picks_<YYYYmmdd_HHMMSS>.html` | The gated report (see below) — the one to read | RELIABLE rows 58.1% vs a 45.7% base (+12.4pt, n=19,327) |
+| `predictions/latest_<YYYYmmdd_HHMMSS>.html` (slate) or `predictions/<Team>_<YYYYmmdd_HHMMSS>.html` (single match) | The classic card view: every fixture as a card with confidence, reasoning and filters | 52.7% vs a ~43.0% base (+9.7pt, n=27,465); the Low bucket is only +2.7pt |
+| `predictions/bettor_<YYYYmmdd_HHMMSS>.html` | The staking card: de-vigged edge, EV%, Quarter-Kelly stakes | Ticketed legs are logged to `kelly_log` (deduped per match/market/pick/odds) and settled by `bettor.py settle` / `audit` once results land; EV is still model disagreement, not edge |
+| `predictions/slip_<YYYYmmdd_HHMMSS>.html` | Consensus slip: RELIABLE rows whose best bet is also the primary pick | Same selection as `picks`, so there is no separate outcome to measure — a convenience view, not a second signal |
+
+`predictions/index.html` is navigation only: it links the four files from one
+completed run.
 
 Every generated report name carries a timestamp, so a new prediction run writes
 a **fresh file** instead of replacing the previous output — consecutive runs get
 different, time-differentiated names and older reports stay on disk.
 
-Everything else in `predictions/` is opt-in via `pr --all-reports`.
+**Mid-run progress is one file, not one per update.** A long slate refreshes
+`predictions/progress.html` and `progress_slip.html` every 50 matches, in place,
+and deletes them when the completed report is written. Without that, every
+50-match publish stamped a new `picks_*`/`slip_*` pair — a 1,521-match run left
+~60 partial files, each a different half-finished snapshot. `index.html` is
+updated only at the end, from that run's explicit paths, so it cannot point at a
+half-finished snapshot or mix `picks`/`latest`/`bettor` from different runs.
+
+`predictions/highestsuccess_<ts>.html` is **opt-in** (`--high-success`), not
+written by default. On a walk-forward holdout its hot-league picks scored 50.8%
+against a 38.5% base (+12.3pt) while *all* 1X2 picks scored 49.9% against 38.7%
+(+11.2pt) — a +1.1pt difference whose standard error is ~1.3pt. That is not a
+measured edge, so the default output does not include another card view over
+the same picks.
+
+The legacy per-angle views (`best`, `consistent`, `high80`, `bankers`,
+`batch_NNN`) remain opt-in via `pr --all-reports`. They reprint the model's
+stated probability with no measured hit rate; the default run does not write
+them.
 
 The gate in the latest `picks_<timestamp>.html` works as follows.
 
@@ -173,10 +205,13 @@ The gate scores a market the way the market is actually settled:
   full-time and counted in `unknown_market_rows` rather than dropped.
 
 **Half-time gating is currently inert, and that is the correct outcome.**
-19,905 fixtures have full-time scores but only 1,228 carry HT scores, so every
+~32k fixtures have full-time scores but only ~2.3k carry HT scores, so every
 `1H` bucket is HELD. Do not "fix" this by borrowing full-time goals — that
-would publish a bucket measured against the wrong scoreline. It resolves on its
-own as `pr results` collects HT scores.
+would publish a bucket measured against the wrong scoreline. HT scores arrive
+two ways: `pr results` collects them going forward, and
+`scripts/backfill_pages.py` re-reads finished Forebet pages (which carry
+`<span class="ht_scr">`) to fill history — resumable, ~3s/match, so run it in
+batches (`--limit`) rather than expecting one sitting.
 
 ### Reserve sides can never be RELIABLE
 
@@ -308,6 +343,53 @@ actually lands, which is why they read as confident and are often wrong:
 pr --all-reports links.txt
 ```
 
+## Retention: generated output self-deletes after 36 hours
+
+Every run writes new timestamped reports and Chrome re-downloads its caches, so
+the folder only grows. `scripts/cleanup.py` enforces a **36-hour retention
+window on generated files**, and an hourly systemd user timer runs it (armed by
+`scripts/install.sh`; on Windows point Task Scheduler at `pr-clean --apply`).
+
+```bash
+pr-clean                       # dry run: show what would be deleted
+pr-clean --apply               # delete now
+pr-clean --apply --verbose     # list every file
+pr-clean --install-timer       # hourly timer (also done by scripts/install.sh)
+pr-clean --uninstall-timer
+pr-clean --json                # machine-readable summary
+pr-clean --ttl-hours 12        # override the window
+```
+
+What it *does* delete (nothing else is in scope):
+
+| Target | Why it is disposable |
+|--------|----------------------|
+| `predictions/**` | Entire directory is generated HTML, gitignored; `history.db` is authoritative |
+| `predictions/picks_*` titled `N/M done` + its `slip_*` | A mid-run progress snapshot is never a report; only the newest live one is kept, and the sweep runs before the 36h TTL |
+| `**/__pycache__/*.pyc`, `*.pyo` | Re-built on the next import |
+| `data/browser_profile/Default/{Cache,Code Cache,GPUCache,…}` + `Service Worker` caches | Chrome caches, re-fetched on demand |
+| `data/browser_profile/component_crx_cache`, `extensions_crx_cache`, `GPUPersistentCache` | Chrome component downloads |
+| `data/browser_profile/Default/Preferences.bad` | Malformed dump Chrome never reads (runaway files of 1.6 GB have been seen) |
+
+What it **never** touches: source code, `history.db`, `seed/`, `ml_models/`,
+`data/*.json` state (pending results, reliability, predictions), `links/`
+slates, or the browser profile's identity files (`Cookies`, `Local State`) —
+that profile holds the Cloudflare clearance `browser_fetch.py` depends on.
+
+Safety properties, all pinned by `TestRetentionCleanup` in
+`scripts/test_regressions.py`:
+
+- **Dry run is the default.** Deletion needs `--apply`.
+- **Allow-list, not age alone.** A file is unlinked only if it is under one of
+  the roots above; the check is repeated immediately before `unlink`.
+- **Symlinks are skipped**, never followed, and every resolved path must stay
+  inside the repo.
+- **Chrome running ⇒ browser caches skipped** (detected via `/proc` or
+  `pgrep`); the timer retries next hour, so no cache is corrupted mid-run.
+
+`pr-clean` is the alias; the timer unit is
+`football-predictor-cleanup.timer` (`systemctl --user list-timers`).
+
 ## Data Integrity: stored odds are mostly unusable
 
 `odds_guard.py` is the single source of truth for whether a price can be
@@ -351,6 +433,71 @@ factor for its bucket, so the number on screen is the one history says to
 expect. Declared confidence labels are *not* reliable and are never used to
 gate output — realised accuracy is High 59.7%, Medium-High 53.0%, Medium 43.7%,
 Low 29.4%.
+
+`bettor.py audit` [A] reports calibration **per market**, not pooled: pooling
+mixed base rates (DC ~85%, 1X2 ~40%) and read as spurious "underconfidence".
+Per market the model is mostly *over*confident where it matters (1X2 High
+52.6% vs 60% target, O/U Low 24.4% vs 30%, DNB Near Certain 25.8% vs 70%), so
+confidence relabeling was evaluated and rejected — the RELIABLE ledger already
+measures each (market, selection, confidence) bucket against its own base rate.
+
+## Over 2.5 model (Dec 2026)
+
+Over 2.5 is the primary O/U head (four-model ensemble, isotonic-calibrated
+until this change). It had never seen Forebet's own goal-line rates even though
+~98% of resolved rows carry them, and the O/U heads were still being
+isotonic-calibrated on top of probabilities that were already close to the
+realised rate.
+
+Production-style chronological holdout — train on rows before 2026-09-01,
+feature selection fitted on that window only, score the 18,289 ex-ante matches
+after it:
+
+| Head | Before | After |
+|------|--------|-------|
+| O/U 2.5 log-loss | 0.6754 | **0.6717** |
+| O/U 2.5 Brier | 0.2413 | **0.2395** |
+| O/U 2.5 accuracy | 57.2% | **58.3%** |
+| Over 1.5 log-loss | 0.5493 | **0.5461** |
+| Over 3.5 log-loss | 0.6271 | **0.6233** |
+| 1X2 log-loss | 1.0302 | **1.0287** |
+| 1X2 accuracy | 48.5% | **48.8%** |
+
+What changed:
+
+- **Nine Forebet goal-line columns are features** (`fb_over25_pct`,
+  `home/away_over25_pct`, `team_over25_avg/diff`, `home/away_over15_pct`,
+  `home/away_over35_pct`), appended after `ml_prob_over/under` so
+  `POST_MATCH_FEATURES = {61,62,63}` and every earlier index keep their
+  meaning. Missing rows fall back to the measured base rates (0.548 / 0.767 /
+  0.338), never an invented constant.
+- **They are not force-selected.** Mutual information picks the 2.5 group on
+  merit. Forcing all nine into the 50-slot budget displaced independent 1X2
+  features and cost 0.0035 1X2 log-loss for a 0.0002 O/U gain.
+- **The feature cap is 55, not 50.** On the same holdout, 55 slots let the new
+  columns in without displacing independents: O/U accuracy 57.9% → 58.3%,
+  1X2 48.7% → 48.8%, Over 1.5/3.5 both improved. 60 slots added nothing.
+- **O/U heads are left raw.** Isotonic calibration raised O/U log-loss across
+  Sep–Nov folds (0.6697 raw → 0.6736 isotonic) while raw predicted 53.6% Over
+  against 54.7% realised. `MLPredictor.train(ou_calibration_method="isotonic")`
+  opts back in for comparison; the default is raw.
+- **2.5 is a named line.** `predict_proba_line(X, "ou25")` and
+  `ml_prob_over25` join the 1.5/3.5 interface, so the slate path treats every
+  goal line uniformly.
+- **The Platt map is opt-in and validated.** `MLPredictor.load` applies
+  `ou_platt.json` only when it declares `active: true` and a positive
+  `validated_logloss_gain`. `scripts/fit_ou_platt.py` now fits on the earliest
+  60% of its evaluation window and validates on the latest 40% (the old random
+  KFold leaked outcomes). The Dec refit gained 0.0003 log-loss, below the 0.001
+  bar, so it is written `active: false` and ignored.
+- **Stale calibration artifacts cannot win.** `save()` deletes calibration
+  files for heads that are now raw, and `load()` trusts
+  `meta.calibration_method_ou` over leftover files. Without this a retrain that
+  left O/U raw silently kept loading the previous run's isotonic maps.
+
+The performance gate is unchanged: these are model probabilities, not a claim
+of betting edge. The ledger still requires a bucket to beat its own base rate
+before any pick is staked.
 
 ## Recent-performance fixes (Oct 2026)
 
@@ -397,6 +544,7 @@ rows are excluded from the measurement but not yet from ML training.
 | `pr --today --days 30 --high-leagues` | Fetch a 30-day slate containing only leagues with measured 1X2 accuracy ≥70% over ≥30 resolved picks → `links/high_30d.html`. Tune with `--min-league-accuracy` / `--min-league-matches`; `--out` overrides the path. Daily auto-refresh of that file reuses the parameters in its header |
 | `pr --no-refresh <file>` | Predict a generated slate exactly as it sits on disk |
 | `pr consensus` / `pr agreement` | Filter the latest card view to 1X2 consensus picks: all three sources agree, or Poisson + ML agree while Forebet differs |
+| `pr output` | Filter the latest card view to picks whose exact competition is measured **above its own base rate** *and* where Poisson, ML and Forebet all agree on the 1X2 outcome → `predictions/output_<ts>.html`. Reserve/youth and draw-risk-capped cards are always removed; the weaker `models` tier is not kept |
 | `pr --weekday` | Auto-fetch all Mon–Fri matches (this week if mid-week, next week if weekend) via Forebet's AJAX per day → `links/weekday.html` |
 | `pr --weekend` | Auto-fetch all Sat–Sun matches (coming weekend; next weekend on Sunday) the same way → `links/weekend.html` |
 | `pr --high-only <file>` | Only show High / Near Certain picks |
@@ -405,6 +553,7 @@ rows are excluded from the measurement but not yet from ML training.
 | `pr --workers N <file>` | Concurrent scrapes (default 4). Scraping is 93% of run time |
 | `pr --analysis pipeline <file>` | Seven-step analyzer from `pipeline.py` (see "One CLI, two backends") |
 | `pr --train-weights` | Train ensemble weights from historical predictions |
+| `pr-clean [--apply]` | Delete generated files older than 36h (dry run by default; hourly timer) |
 
 ## Generated slates refresh themselves
 
@@ -446,12 +595,14 @@ choice rather than a guess.
 `links/weekday.html` holds ~946 matches. Serially that is ~45 minutes of
 apparent hang. Two mechanisms fix it:
 
-**Live output.** A run rewrites the single `predictions/picks_<YYYYmmdd_HHMMSS>.html` every 50
-matches (`PUBLISH_EVERY`). Open it while the run continues; it is always a
-whole-file snapshot, not an append. Nothing else is written *mid-run* — no
-`batch_NNN_<ts>.html` files, which is what the old batcher produced (46MB across 15
-near-duplicate files). The card view and `bettor_<ts>.html` are written once, at the
-end of the run.
+**Live output.** A run rewrites `predictions/progress.html` (and its paired
+`progress_slip.html`) every 50 matches (`PUBLISH_EVERY`). Open it while the run
+continues; it is always a whole-file snapshot, not an append, and it is deleted
+when the completed `picks_<ts>.html` is written. Nothing else is written
+*mid-run* — no `batch_NNN_<ts>.html` files, which is what the old batcher
+produced (46MB across 15 near-duplicate files), and no fresh
+`picks_*`/`slip_*` pair per progress update. The card view and
+`bettor_<ts>.html` are written once, at the end of the run.
 
 **Overlapped fetching.** Measured per match on live fixtures: 2.5s scraping
 against 0.23s of analysis, so scraping is 93% of wall clock and it is spent

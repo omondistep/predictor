@@ -137,6 +137,14 @@ else
     echo "==> Add to your shell rc: export PATH=\"$BINDIR:\$PATH\" && source $DIR/scripts/aliases.sh"
 fi
 
+# ── Retention: generated files self-delete after 36h ─────────────────────────
+echo "==> Installing retention timer..."
+if "$VENV_PY" "$DIR/scripts/cleanup.py" --install-timer >/dev/null 2>&1; then
+    echo "    hourly cleanup timer installed (36h retention)"
+else
+    echo "    systemd user timer unavailable — run scripts/cleanup.py --apply manually"
+fi
+
 # ── Verify install ────────────────────────────────────────────────────────────
 echo "==> Verifying install (DB + models)..."
 "$VENV_PY" -c "from database import DB_PATH; from ml_model import MLPredictor; m=MLPredictor.load(auto_train=False); print('    DB :', DB_PATH); print('    ML :', 'trained' if (m and m.is_trained) else 'NOT trained')"

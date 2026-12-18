@@ -22,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from report_paths import stamped_path
-from scripts.filter_output import _house_blocked
+from scripts.filter_output import _agreement_state, _house_blocked, _script_or_end
 
 PRED_DIR = Path(__file__).resolve().parent.parent / "predictions"
 
@@ -30,27 +30,6 @@ PRED_DIR = Path(__file__).resolve().parent.parent / "predictions"
 def _latest_card_file():
     cards = sorted(PRED_DIR.glob("latest_*.html"))
     return cards[-1] if cards else PRED_DIR / "latest.html"
-
-
-def _agreement_state(block):
-    """Read the consensus tier from the banner, with a text fallback.
-
-    The banner now carries an explicit `data-1x2-agreement` state. Older runs
-    made before that attribute existed still have the new wording, so recognise
-    the two unambiguous text forms as well. A card that only says
-    ``Forebet agrees: ...`` is *not* assumed to be all-three — that was the old,
-    ambiguous badge this filter exists to replace.
-    """
-    m = re.search(r'data-1x2-agreement="([^"]+)"', block)
-    if m:
-        return m.group(1)
-    plain = re.sub(r"<[^>]+>", " ", block)
-    plain = plain.replace("&middot;", "·")
-    if "Forebet agrees:" in plain and "Models agree:" in plain:
-        return "all3"
-    if "Models agree:" in plain and "Forebet differs:" in plain:
-        return "models"
-    return None
 
 
 def main(src=None, dst=None, allowed=None):
@@ -73,7 +52,8 @@ def main(src=None, dst=None, allowed=None):
 
     blocks = []
     for i, (start, fid) in enumerate(card_starts):
-        end = card_starts[i + 1][0] if i + 1 < len(card_starts) else html.find("<script>", start)
+        end = (card_starts[i + 1][0] if i + 1 < len(card_starts)
+               else _script_or_end(html, start))
         blocks.append(html[start:end])
 
     kept = []
@@ -92,7 +72,7 @@ def main(src=None, dst=None, allowed=None):
 
     first_start = card_starts[0][0] if card_starts else 0
     head = html[:first_start]
-    script_idx = html.find("<script>", card_starts[-1][0]) if card_starts else len(html)
+    script_idx = _script_or_end(html, card_starts[-1][0]) if card_starts else len(html)
     tail = html[script_idx:]
 
     title = (f"Predictions (Consensus: all three agree or Poisson + ML agree) — "

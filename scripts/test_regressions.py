@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -394,8 +395,50 @@ class TestThreeWay1X2Indicator(unittest.TestCase):
         self.assertIn("summary_banner_html", src)
         self.assertNotIn("{league_perf_html}", src)
         self.assertNotIn("{fb_badge_html}", src)
-        self.assertIn("_banner_bits.append(_agree_text)", src)
+        self.assertIn('data-source="forebet-calls"', src)
+        self.assertIn('data-source="probability-model"', src)
+        self.assertIn('data-source="ml-model"', src)
+        self.assertIn('data-source="agreement"', src)
         self.assertIn('data-1x2-agreement="{_agree_state}"', src)
+
+    def test_card_report_renders_ml_panel_without_undefined_local(self):
+        """The card view must not depend on a local removed with the old badge.
+
+        `_write_html` used to define `_ml` while building the old comparison
+        badge, then read it again for the ML-only panel.  Replacing that badge
+        left the panel reading a name that no longer existed, so the final
+        HTML write raised NameError after a whole slate had been scraped.
+        """
+        import predict as P
+
+        ml = {
+            "pick": "Home win", "market": "1X2", "confidence": "High",
+            "all_picks": [{"market": "1X2", "pick": "Home win",
+                           "model_prob": 0.62, "confidence": "High",
+                           "decision_value": 0.21}],
+            "reasoning": ["ML probe reasoning"], "exp_goals": None,
+            "_exp_goals": (1.8, 1.1), "_kelly_stake": 0.02,
+            "_ml_odds": {
+                "ml_1x2": {"odds": {"home": 2.10, "draw": 3.40, "away": 3.60}},
+                "ml_ou": {"odds": {"over": 2.00, "under": 1.80}},
+                "ml_btts": {"odds": {"yes": 2.00, "no": 1.80}},
+            },
+        }
+        row = {
+            "home": "Alpha", "away": "Beta", "league": "Test League",
+            "date": "2026-11-30", "time": "20:00",
+            "url": "https://example.test/match",
+            "confidence": "High", "market": "1X2", "pick": "Home win",
+            "all_picks": [{"market": "1X2", "pick": "Home win",
+                           "model_prob": 0.60, "confidence": "High"}],
+            "_exp_goals": (1.8, 1.1), "_ml_analysis": ml,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out = P._write_html([row], [row["url"]], False, False,
+                                _save_to=Path(td) / "card.html")
+            html = out.read_text()
+        self.assertIn("model-ml", html)
+        self.assertIn("ML probe reasoning", html)
 
     def test_consensus_filter_keeps_both_agreement_tiers(self):
         import tempfile
@@ -429,6 +472,79 @@ class TestThreeWay1X2Indicator(unittest.TestCase):
         self.assertNotIn('data-match-id="4"', out)
         self.assertIn("all three", out)
         self.assertIn("Forebet differs", out)
+
+    def test_high_success_summary_uses_the_defined_threshold(self):
+        """The high-success block referenced an undefined ``min_acc``.
+
+        It is only reached when at least one fixture clears the high-success
+        filter, so a short slate appeared to work and a larger one crashed
+        after writing the picks, card and bettor reports.
+        """
+        import inspect
+        import predict as P
+        src = inspect.getsource(P.run_forebet_predictions)
+        self.assertNotRegex(src, r"\bmin_acc\b")
+        self.assertIn("min_score:g", src)
+
+    def test_card_emits_above_base_attribute(self):
+        """Filters must read a state, not match the badge wording."""
+        import predict as P
+
+        row = {
+            "home": "Alpha", "away": "Beta", "league": "Test League",
+            "date": "2026-11-30", "time": "20:00",
+            "url": "https://example.test/match",
+            "confidence": "High", "market": "1X2", "pick": "Home win",
+            "all_picks": [], "_exp_goals": (1.8, 1.1),
+            "league_difficulty": {"grade": "reliable", "edge_pts": 3.4,
+                                  "matches": 42, "accuracy": 55.0},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            html = P._write_html([row], [row["url"]], False, False,
+                                 _save_to=Path(td) / "card.html").read_text()
+        self.assertIn('data-above-base="1"', html)
+        self.assertIn('data-base-edge="3.4"', html)
+        self.assertIn("Above base rate", html)
+
+    def test_output_filter_requires_above_base_and_all3(self):
+        """`pr output` keeps above-base picks where all three sources agree.
+
+        At-base/all3, above-base/models and house-blocked cards are all
+        dropped: the request is above the base rate *and* Poisson, ML and
+        Forebet agreeing on the outcome.
+        """
+        import tempfile
+        from pathlib import Path
+        from scripts.filter_output import _above_base, _keep, main
+
+        head = "<html><title>x</title><body>"
+        tail = "</body></html>"
+
+        def card(fid, above, state, blocked=False):
+            extra = ' data-draw-risk="1"' if blocked else ""
+            return (f'<div class="card" data-match-id="{fid}" '
+                    f'data-above-base="{1 if above else 0}"{extra}>'
+                    f'<div class="summary-banner" '
+                    f'data-1x2-agreement="{state}"></div></div>')
+
+        html = (head + card("1", True, "all3") + card("2", False, "all3")
+                + card("3", True, "models") + card("4", True, "all3", blocked=True)
+                + tail)
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "latest_test.html"
+            src.write_text(html)
+            out = main(src=src, dst=Path(td) / "output.html").read_text()
+        self.assertIn('data-match-id="1"', out)
+        self.assertNotIn('data-match-id="2"', out)
+        self.assertNotIn('data-match-id="3"', out)
+        self.assertNotIn('data-match-id="4"', out)
+        self.assertIn("above its own base rate", out)
+
+        # Old reports without the attribute still work via the badge text.
+        self.assertTrue(_above_base("✓ Above base rate: +3.2pts (40 scored picks)"))
+        self.assertFalse(_above_base("no badge here"))
+        self.assertTrue(_keep(card("5", True, "all3")))
+        self.assertFalse(_keep(card("6", True, "models")))
 
 
 class TestMarketAwareScoring(unittest.TestCase):
@@ -1624,8 +1740,96 @@ class TestMLLeakageAndElo(unittest.TestCase):
         X = rng.normal(size=(400, len(self.M.FEATURE_NAMES))).astype(np.float32)
         y1 = (X[:, 61] > 0).astype(int)        # HT home goals perfectly "predictive"
         y2 = (X[:, 5] > 0).astype(int)
-        sel = self.M.select_features(X, y1, y2, max_features=50, min_independent=30)
+        sel = self.M.select_features(X, y1, y2, max_features=55, min_independent=30)
         self.assertFalse(set(int(i) for i in sel) & self.M.POST_MATCH_FEATURES)
+
+    def test_forebet_goal_line_features_are_scaled_and_defaulted(self):
+        idx = self.M.FEATURE_NAMES.index
+        row = {"home_form": "W", "away_form": "L",
+               "forebet_over25_pct": 62, "home_over25_pct": 55,
+               "away_over25_pct": 45, "home_over15_pct": 80,
+               "away_over15_pct": 70, "home_over35_pct": 30,
+               "away_over35_pct": 40}
+        f = self.M.extract_features_from_db_row(row)
+        self.assertAlmostEqual(float(f[idx("fb_over25_pct")]), 0.62, places=5)
+        self.assertAlmostEqual(float(f[idx("home_over25_pct")]), 0.55, places=5)
+        self.assertAlmostEqual(float(f[idx("away_over25_pct")]), 0.45, places=5)
+        self.assertAlmostEqual(float(f[idx("team_over25_avg")]), 0.50, places=5)
+        self.assertAlmostEqual(float(f[idx("team_over25_diff")]), 0.10, places=5)
+        self.assertAlmostEqual(float(f[idx("home_over15_pct")]), 0.80, places=5)
+        self.assertAlmostEqual(float(f[idx("away_over35_pct")]), 0.40, places=5)
+
+        # Missing columns fall back to the measured all-time base rates.
+        blank = self.M.extract_features_from_db_row(
+            {"home_form": "", "away_form": ""})
+        for name, default in (("fb_over25_pct", 0.548),
+                              ("team_over25_diff", 0.0),
+                              ("home_over15_pct", 0.767),
+                              ("away_over35_pct", 0.338)):
+            self.assertAlmostEqual(float(blank[idx(name)]), default, places=5)
+
+    def test_named_feature_indices_survive_appended_features(self):
+        """New features are appended; existing index-based rules must not move.
+
+        POST_MATCH_FEATURES is index-based, so appending is only safe while
+        61–63 stay the half-time goal columns. The old `len(FEATURE_NAMES)-2`
+        lookups for ml_prob_over/under would have pointed at the new features.
+        """
+        idx = self.M.FEATURE_NAMES.index
+        self.assertEqual(list(self.M.FEATURE_NAMES[61:64]),
+                         ["ht_home_goals", "ht_away_goals", "ht_total_goals"])
+        self.assertGreater(idx("fb_over25_pct"), idx("ml_prob_under"))
+        f = self.M.extract_features_from_game_record({})
+        self.assertEqual(float(f[idx("ml_prob_over")]), 0.5)
+        self.assertEqual(float(f[idx("ml_prob_under")]), 0.5)
+        self.assertAlmostEqual(float(f[idx("fb_over25_pct")]), 0.548, places=5)
+        self.assertAlmostEqual(float(f[idx("team_over25_avg")]), 0.548, places=5)
+
+    def test_load_ignores_stale_ou_calibration_files(self):
+        """meta.calibration_method_ou = None must beat leftover joblib files.
+
+        The artifact directory is shared across retrains; before this guard a
+        retrain that left O/U raw kept loading isotonic calibrators written by
+        the previous run, silently undoing the measured choice.
+        """
+        import tempfile
+        from pathlib import Path
+        import joblib
+
+        saved = self.M.MODELS_DIR
+        with tempfile.TemporaryDirectory() as tmp:
+            self.M.MODELS_DIR = Path(tmp)
+            try:
+                self.M.MLPredictor().save()
+                path = Path(tmp) / "ml_predictor"
+                for name in ("cal_rf_ou", "cal_gb_ou", "cal_xgb_ou", "cal_lgb_ou",
+                             "cal_lgb_ou15", "cal_lgb_ou35"):
+                    joblib.dump("stale", path / f"{name}.joblib")
+                loaded = self.M.MLPredictor.load(auto_train=False)
+            finally:
+                self.M.MODELS_DIR = saved
+        self.assertIsNotNone(loaded)
+        self.assertIsNone(loaded.cal_rf_ou)
+        self.assertIsNone(loaded.cal_lgb_ou15)
+
+    def test_save_removes_calibration_files_for_raw_heads(self):
+        import tempfile
+        from pathlib import Path
+        import joblib
+
+        ml = self.M.MLPredictor()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ml_predictor"
+            path.mkdir(parents=True)
+            stale = path / "cal_rf_ou.joblib"
+            joblib.dump("stale", stale)
+            saved = self.M.MODELS_DIR
+            self.M.MODELS_DIR = Path(tmp)
+            try:
+                ml.save()
+            finally:
+                self.M.MODELS_DIR = saved
+            self.assertFalse(stale.exists())
 
 
 class TestLeagueNames(unittest.TestCase):
@@ -1824,6 +2028,68 @@ class TestTimestampedOutputs(unittest.TestCase):
             again = stamped_path(base)
             self.assertNotEqual(base, again, "a new run must not replace the old file")
             self.assertEqual(base.read_text(), "first run")
+
+
+class TestReportFileProvenance(unittest.TestCase):
+    """One run writes one picks/slip pair, and the index names that run.
+
+    A 1,521-match slate refreshes its live report every 50 matches.  Every
+    refresh called ``stamped_path``, so one run left ~60 partial
+    ``picks_<ts>.html`` + ``slip_<ts>.html`` files, each a different
+    half-finished snapshot.  ``index.html`` then pointed at the newest partial
+    while ``latest``/``bettor`` belonged to an older completed run.
+    """
+
+    RESULT = {
+        "pick": "Under 2.5", "market": "O/U", "confidence": "Medium",
+        "home": "A", "away": "B", "league": "Testland",
+        "date": "2026-12-12 12:00", "_exp_goals": (1.2, 1.0),
+        "forebet_url": "x-1",
+    }
+
+    def test_progress_report_refreshes_one_file(self):
+        import reliable_report as R
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            first = R.write_report([dict(self.RESULT)], d / "progress.html",
+                                   auto_rebuild=False, stamp=False)
+            again = R.write_report([dict(self.RESULT)], d / "progress.html",
+                                   auto_rebuild=False, stamp=False)
+            self.assertEqual(first, again, "a progress refresh must reuse its file")
+            self.assertEqual(sorted(p.name for p in d.glob("*.html")),
+                             ["progress.html", "progress_slip.html"])
+
+    def test_slip_pairs_with_its_picks_report(self):
+        from reliable_report import slip_path_for
+        self.assertEqual(slip_path_for(Path("predictions/picks_20261211_045110.html")).name,
+                         "slip_20261211_045110.html")
+        self.assertEqual(slip_path_for(Path("predictions/progress.html")).name,
+                         "progress_slip.html")
+
+    def test_index_links_one_explicit_run(self):
+        import reliable_report as R
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            old = {
+                "picks": d / "picks_20260101_010101.html",
+                "card": d / "latest_20260101_010101.html",
+                "bettor": d / "bettor_20260101_010101.html",
+                "slip": d / "slip_20260101_010101.html",
+            }
+            for p in old.values():
+                p.write_text("x")
+            # A newer, different run exists on disk; the explicit older run
+            # must still win, so a partial progress write cannot take over.
+            for p in old.values():
+                newer = p.with_name(p.name.replace("20260101_010101",
+                                                   "20260202_020202"))
+                newer.write_text("newer")
+            R.write_index(d, picks=old["picks"], card=old["card"],
+                          bettor=old["bettor"], slip=old["slip"])
+            idx = (d / "index.html").read_text()
+            for p in old.values():
+                self.assertIn(p.name, idx)
+            self.assertNotIn("20260202_020202", idx)
 
 
 class TestCustomSlates(unittest.TestCase):
@@ -2151,6 +2417,235 @@ class TestFilteredOutputHouseRules(unittest.TestCase):
         from scripts.filter_output import _house_blocked
         block = '<div class="card"><span class="teams">Willem II vs Roda JC</span></div>'
         self.assertFalse(_house_blocked(block))
+
+
+class TestRetentionCleanup(unittest.TestCase):
+    """Retention must never reach outside its generated-file allow-list."""
+
+    def setUp(self):
+        import scripts.cleanup as cleanup
+        self.C = cleanup
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name)
+        for rel in ("predictions", "data/browser_profile/Default/Cache",
+                    "scripts/__pycache__"):
+            (self.repo / rel).mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _write(self, rel, hours_old, payload=b"x" * 10):
+        path = self.repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+        stamp = time.time() - hours_old * 3600
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def _collect_and_delete(self):
+        groups = self.C.collect(self.repo, ttl_hours=36)
+        self.C.delete_groups(groups, self.repo)
+        return groups
+
+    def test_old_reports_deleted_new_reports_kept(self):
+        old = self._write("predictions/picks_old.html", 40)
+        new = self._write("predictions/picks_new.html", 1)
+        self._collect_and_delete()
+        self.assertFalse(old.exists())
+        self.assertTrue(new.exists())
+        self.assertTrue((self.repo / "predictions").is_dir())
+
+    def _report(self, rel, title, hours_old=1):
+        payload = (f"<html><head><title>{title}</title></head>"
+                   f"<body>x</body></html>").encode()
+        return self._write(rel, hours_old, payload)
+
+    def test_partial_progress_snapshots_are_swept_before_ttl(self):
+        """A 521/1000 snapshot is not a report, even when it is brand new.
+
+        Keep the newest partial because it may be the live view of a run still
+        in flight; older ones and their paired slips are garbage.
+        """
+        old = self._report("predictions/picks_20260101_010101.html",
+                           "Reliable Picks — 100/1000 done")
+        old_slip = self._report("predictions/slip_20260101_010101.html",
+                                "Consensus Slip")
+        new = self._report("predictions/picks_20260101_020202.html",
+                           "Reliable Picks — 200/1000 done")
+        new_slip = self._report("predictions/slip_20260101_020202.html",
+                                "Consensus Slip")
+        self._collect_and_delete()
+        self.assertFalse(old.exists())
+        self.assertFalse(old_slip.exists())
+        self.assertTrue(new.exists(), "the newest partial may be the live run")
+        self.assertTrue(new_slip.exists())
+
+    def test_partial_snapshot_superseded_by_completed_report(self):
+        partial = self._report("predictions/picks_20260101_010101.html",
+                               "Reliable Picks — 100/1000 done")
+        partial_slip = self._report("predictions/slip_20260101_010101.html",
+                                    "Consensus Slip")
+        complete = self._report("predictions/picks_20260101_020202.html",
+                                "Reliable Picks — run")
+        self._collect_and_delete()
+        self.assertFalse(partial.exists())
+        self.assertFalse(partial_slip.exists())
+        self.assertTrue(complete.exists())
+
+    def test_fresh_completed_report_is_kept(self):
+        complete = self._report("predictions/picks_20260101_020202.html",
+                                "Reliable Picks — run")
+        self._collect_and_delete()
+        self.assertTrue(complete.exists())
+
+    def test_source_db_seed_and_ml_models_are_never_deleted(self):
+        protected = [
+            self._write("predict.py", 1000),
+            self._write("history.db", 1000),
+            self._write("seed/data/pending_results.json", 1000),
+            self._write("data/pending_results.json", 1000),
+            self._write("ml_models/ml_predictor/model.joblib", 1000),
+        ]
+        groups = self.C.collect(self.repo, ttl_hours=36)
+        collected = {path for group in groups for path in group.files}
+        for path in protected:
+            self.assertNotIn(path, collected)
+        self.C.delete_groups(groups, self.repo)
+        for path in protected:
+            self.assertTrue(path.exists(), f"{path} must survive cleanup")
+
+    def test_symlink_is_neither_deleted_nor_followed(self):
+        secret = self._write("source_data.txt", 1000)
+        link = self.repo / "predictions" / "link.html"
+        link.symlink_to(secret)
+        self._collect_and_delete()
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(secret.exists())
+
+    def test_only_old_pyc_files_are_deleted(self):
+        old = self._write("scripts/__pycache__/mod.cpython-312.pyc", 48)
+        new = self._write("scripts/__pycache__/fresh.cpython-312.pyc", 2)
+        note = self._write("scripts/__pycache__/notes.txt", 48)
+        self._collect_and_delete()
+        self.assertFalse(old.exists())
+        self.assertTrue(new.exists())
+        self.assertTrue(note.exists(), "only *.pyc/*.pyo are in scope")
+        self.assertTrue((self.repo / "scripts" / "__pycache__").is_dir())
+
+    def test_browser_caches_deleted_but_cookies_and_preferences_kept(self):
+        cache = self._write("data/browser_profile/Default/Cache/data_0", 48)
+        bad = self._write("data/browser_profile/Default/Preferences.bad", 48)
+        cookies = self._write("data/browser_profile/Default/Cookies", 48)
+        prefs = self._write("data/browser_profile/Default/Preferences", 48)
+        self._collect_and_delete()
+        self.assertFalse(cache.exists())
+        self.assertFalse(bad.exists())
+        self.assertTrue(cookies.exists(), "Cloudflare clearance needs cookies")
+        self.assertTrue(prefs.exists())
+
+    def test_delete_refuses_a_file_handed_in_from_outside_the_allow_list(self):
+        outside = self._write("predict.py", 1000)
+        group = self.C.Group("fake", self.repo)
+        group.add(outside, outside.stat().st_size)
+        self.C.delete_groups([group], self.repo)
+        self.assertTrue(outside.exists())
+        self.assertTrue(group.errors)
+
+    def test_apply_only_unlinks_collected_files(self):
+        old = self._write("predictions/picks_old.html", 40)
+        groups = self.C.collect(self.repo, ttl_hours=36)
+        self.assertIn(old, [p for group in groups for p in group.files])
+        self.C.delete_groups(groups, self.repo)
+        self.assertFalse(old.exists())
+
+
+class TestCloudflareDetection(unittest.TestCase):
+    """A genuine Forebet page is never called a Cloudflare block.
+
+    ``pr <match url>`` used to print "HTTP 200 ... Cloudflare block — retried
+    4×" and "[Skipped — Cloudflare rate-limited]" for a page it had fetched
+    fine: 408 KB, ``<h1>Nice VS Lens</h1>``.  Cloudflare injects a
+    ``/cdn-cgi/challenge-platform/scripts/precursor/main.js`` tag into every
+    page it protects, and that literal string was in ``_CHALLENGE_MARKERS``, so
+    every real page tripped it.  Two distinct URLs then tripped the global
+    fail-fast and 300 s of further predictions failed without even trying.
+    """
+
+    # Trimmed from the real match page: the precursor script tag that broke it,
+    # a heading, and real content.
+    REAL_PAGE = (
+        "<!DOCTYPE html><html><head><title>Nice vs Lens Prediction - "
+        "12 Dec 2026</title><script>var u='/cdn-cgi/challenge-platform/"
+        "scripts/precursor/main.js?ray=a6952ce98dbaca00';</script></head>"
+        "<body><h1>Nice VS Lens 12/12/2026 20:45 GMT</h1>"
+        "<div class='breadcrumb'>Football</div></body></html>"
+    )
+
+    # Cloudflare's managed-challenge interstitial.
+    INTERSTITIAL = (
+        "<!DOCTYPE html><html><head><title>Just a moment...</title></head>"
+        "<body><div id='challenge-stage'></div></body></html>"
+    )
+
+    # Cloudflare's block page, which carries no "just a moment" title.
+    BLOCK_PAGE = (
+        "<!DOCTYPE html><html><head><title>Attention Required! | "
+        "Cloudflare</title></head><body><div class='cf-error-details'>"
+        "Sorry, you have been blocked</div></body></html>"
+    )
+
+    def test_real_page_with_challenge_platform_tag_is_not_blocked(self):
+        from webfetch import _looks_blocked
+        self.assertFalse(_looks_blocked(self.REAL_PAGE))
+        self.assertIn("challenge-platform", self.REAL_PAGE.lower(),
+                      "the fixture must still carry the tag that caused the bug")
+
+    def test_interstitial_and_block_page_are_blocked(self):
+        from webfetch import _looks_blocked
+        self.assertTrue(_looks_blocked(self.INTERSTITIAL))
+        self.assertTrue(_looks_blocked(self.BLOCK_PAGE))
+
+    def test_challenge_platform_without_a_heading_is_blocked(self):
+        from webfetch import _looks_blocked
+        body = ("<html><body><script src='/cdn-cgi/challenge-platform/h/b/"
+                "orchestrate/jsch/v1'></script></body></html>")
+        self.assertTrue(_looks_blocked(body),
+                        "an h1-less body is not a real Forebet page")
+
+    def test_empty_body_is_blocked(self):
+        from webfetch import _looks_blocked
+        self.assertTrue(_looks_blocked(""))
+
+    def test_a_successful_fetch_is_not_rewritten_as_a_block(self):
+        """The detector sits inside fetch_with_retry: a 200 pass must survive it."""
+        import webfetch
+
+        class _Resp:
+            status_code = 200
+
+            def __init__(self, text):
+                self.text = text
+
+        class _Session:
+            def __init__(self, text):
+                self._text = text
+                self.headers = {}
+
+            def get(self, url, timeout=None):
+                return _Resp(self._text)
+
+        orig = webfetch.create_session
+        try:
+            webfetch.create_session = lambda imp=None: _Session(self.REAL_PAGE)
+            webfetch._blocked_until = 0.0
+            webfetch._blocked_urls.clear()
+            res = webfetch.fetch_with_retry("https://example.invalid/m1",
+                                            max_attempts=1)
+        finally:
+            webfetch.create_session = orig
+            webfetch._blocked_until = 0.0
+            webfetch._blocked_urls.clear()
+        self.assertTrue(res.ok, "a 200 real page must be reported ok")
 
 
 if __name__ == "__main__":

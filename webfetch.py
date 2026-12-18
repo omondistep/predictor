@@ -41,15 +41,28 @@ ROTATE_AMONG = [
     "chrome136", "chrome133a", "chrome131", "chrome124",
 ]
 
+# Decisive Cloudflare interstitial markers: the challenge page's stage text and
+# the block page's clamping elements. None of them appear in a real Forebet page
+# (verified against the today slate and a match page: every one of these is
+# absent, so a hit here really does mean an interstitial).
 _CHALLENGE_MARKERS = (
     "just a moment",
     "cf-chl-",
-    "challenge-platform",
     "cf-please-wait",
     "attention required",
     "verifying you are human",
     "enable javascript and cookies",
+    "you have been blocked",
+    "cf-error-details",
 )
+
+# Cloudflare also injects a /cdn-cgi/challenge-platform/scripts/precursor/main.js
+# tag into *every* page it protects, ordinary 200s included. So this string is
+# not evidence of a block on its own — a perfectly good match page carries it,
+# which is what made `pr` report a "Cloudflare block" on a 408 KB page whose h1
+# read "Nice VS Lens" and whose fetch had actually succeeded. It only counts
+# together with the absence of a page heading, which a challenge never has.
+_CF_ASSET_MARKERS = ("challenge-platform",)
 
 # IP-level Cloudflare blocks hit *every* URL, so when more than one distinct
 # URL is blocked we stop retrying per-URL and make subsequent calls fail fast
@@ -81,14 +94,20 @@ def _note_blocked_url(url):
 
 
 def _looks_blocked(body: str) -> bool:
-    """Heuristic for whether a body is a Cloudflare challenge / block page."""
+    """Heuristic for whether a body is a Cloudflare challenge / block page.
+
+    Decisive markers first. Then the challenge-platform asset, which is only
+    consulted for bodies that carry no heading at all — that tag is injected
+    into genuine pages too, so matching it alone blocked every real page.
+    """
     if not body:
         return True
     low = body.lower()
-    return (
-        "cf-ray" in low
-        and any(m in low for m in _CHALLENGE_MARKERS)
-    ) or any(m in low for m in _CHALLENGE_MARKERS)
+    if any(m in low for m in _CHALLENGE_MARKERS):
+        return True
+    if any(m in low for m in _CF_ASSET_MARKERS) and "<h1" not in low:
+        return True
+    return False
 
 
 def _load_cookies() -> dict:

@@ -80,6 +80,8 @@ CREATE TABLE IF NOT EXISTS matches (
     ml_prob_home REAL,
     ml_prob_draw REAL,
     ml_prob_away REAL,
+    ml_prob_over REAL,
+    ml_prob_under REAL,
     forebet_prob_home REAL,
     forebet_prob_draw REAL,
     forebet_prob_away REAL,
@@ -350,6 +352,8 @@ _MIGRATIONS = [
     ("matches", "ml_prob_home", "REAL"),
     ("matches", "ml_prob_draw", "REAL"),
     ("matches", "ml_prob_away", "REAL"),
+    ("matches", "ml_prob_over", "REAL"),
+    ("matches", "ml_prob_under", "REAL"),
     ("matches", "forebet_prob_home", "REAL"),
     ("matches", "forebet_prob_draw", "REAL"),
     ("matches", "forebet_prob_away", "REAL"),
@@ -501,6 +505,7 @@ def save_prediction(data: dict) -> int:
         "our_stake": 0, "our_market": None, "method_used": None,
         "poisson_prob_home": None, "poisson_prob_draw": None, "poisson_prob_away": None,
         "ml_prob_home": None, "ml_prob_draw": None, "ml_prob_away": None,
+        "ml_prob_over": None, "ml_prob_under": None,
         "forebet_prob_home": None, "forebet_prob_draw": None, "forebet_prob_away": None,
     }
     for k, v in defaults.items():
@@ -550,6 +555,7 @@ def save_prediction(data: dict) -> int:
             our_stake, our_market, method_used,
             poisson_prob_home, poisson_prob_draw, poisson_prob_away,
             ml_prob_home, ml_prob_draw, ml_prob_away,
+            ml_prob_over, ml_prob_under,
             forebet_prob_home, forebet_prob_draw, forebet_prob_away,
             ht_home_goals, ht_away_goals,
             home_injured_total, home_forwards_out, home_midfielders_out,
@@ -593,6 +599,7 @@ def save_prediction(data: dict) -> int:
             :our_stake, :our_market, :method_used,
             :poisson_prob_home, :poisson_prob_draw, :poisson_prob_away,
             :ml_prob_home, :ml_prob_draw, :ml_prob_away,
+            :ml_prob_over, :ml_prob_under,
             :forebet_prob_home, :forebet_prob_draw, :forebet_prob_away,
             :ht_home_goals, :ht_away_goals,
             :home_injured_total, :home_forwards_out, :home_midfielders_out,
@@ -1646,28 +1653,41 @@ def get_dynamic_weights(league: str = None, market: str = None, min_samples: int
     return weights
 
 
-def train_weights_from_history(market: str = "1X2", min_samples: int = 10):
+def train_weights_from_history(market: str = "1X2", min_samples: int = 10,
+                               days: int = None):
     """Train ensemble weights from historical predictions.
-    
+
     For each league, computes per-source accuracy from calibration_log
     and updates component_accuracy table. This allows the model to learn
-    which source (Forebet, Poisson, ML) is most accurate per league.
-    
+    which source (Forebet, Poisson, ML) is most accurate per league.  Forebet
+    accuracy uses `forebet_correct` (Forebet's own pick vs result); when
+    Forebet is more accurate than our model in a league its `forebet` weight
+    rises.  `days`, if set, restricts to the last N days (e.g. recent-7d
+    form); default None uses all history.  House rule: keep `min_samples`
+    >= ~25 in practice for anything you act on.
+
     Returns dict with summary of changes.
     """
     conn = get_db()
-    
+
+    # optional recency window applied to every calibration_log read here
+    _day_filter = ""
+    _day_params: list = []
+    if days:
+        _day_filter = " AND created_at >= datetime('now', ?)"
+        _day_params.append(f"-{int(days)} days")
+
     # Get all leagues with enough 1X2 predictions
-    leagues = conn.execute("""
+    leagues = conn.execute(f"""
         SELECT league, COUNT(*) as total,
                SUM(CASE WHEN correct = 1 THEN 1 ELSE 0 END) as ensemble_correct,
                SUM(CASE WHEN forebet_correct = 1 THEN 1 ELSE 0 END) as forebet_correct,
                SUM(CASE WHEN forebet_correct IS NOT NULL THEN 1 ELSE 0 END) as has_forebet
         FROM calibration_log
-        WHERE market = ? AND actual_result IS NOT NULL
+        WHERE market = ? AND actual_result IS NOT NULL{_day_filter}
         GROUP BY league
         HAVING total >= ?
-    """, (market, min_samples)).fetchall()
+    """, [market] + _day_params + [min_samples]).fetchall()
     
     updated = 0
     results = {}
@@ -1695,19 +1715,19 @@ def train_weights_from_history(market: str = "1X2", min_samples: int = 10):
         
         # Get overlap: how often ensemble pick matches forebet pick
         # forebet_pred can be: "1" (home), "2" (away), "X" (draw), or "H", "A", "D"
-        overlap_row = conn.execute("""
+        overlap_row = conn.execute(f"""
             SELECT COUNT(*) as overlap,
                    SUM(CASE WHEN correct = 1 THEN 1 ELSE 0 END) as overlap_correct
             FROM calibration_log
-            WHERE market = ? AND league = ? 
+            WHERE market = ? AND league = ?
               AND actual_result IS NOT NULL
-              AND forebet_pred IS NOT NULL
+              AND forebet_pred IS NOT NULL{_day_filter}
               AND (
                 (forebet_pred IN ('H', '1') AND our_prediction = 'Home win')
                 OR (forebet_pred IN ('D', 'X') AND our_prediction = 'Draw')
                 OR (forebet_pred IN ('A', '2') AND our_prediction = 'Away win')
               )
-        """, (market, league)).fetchone()
+        """, [market, league] + _day_params).fetchone()
         
         overlap = overlap_row["overlap"] or 0
         overlap_correct = overlap_row["overlap_correct"] or 0
@@ -1843,6 +1863,121 @@ def get_ml_league_accuracy(league: str, market: str, min_samples: int = 5) -> di
         result["use_ml"] = result["ml_accuracy"] > 0.45
     
     return result
+
+
+# ── Bettor staking log ──────────────────────────────────────────────────────
+# kelly_log records every ticketed bettor pick so audit [E] can measure real
+# ROI instead of reporting an empty table forever.  result: NULL = unsettled,
+# 1 = win, 0 = loss, 2 = push (stake returned, e.g. a drawn DNB).
+
+def record_kelly_pick(match_id, market, pick, model_prob, implied_prob,
+                      kelly_stake, odds):
+    """Log a ticketed pick.  Dedupes on (match_id, market, pick, odds) while
+    the row is still unsettled, so re-running `bettor slip`/`card` on the same
+    slate does not double-count a position."""
+    if match_id is None or not market or not pick:
+        return
+    conn = get_db()
+    try:
+        dup = conn.execute(
+            "SELECT 1 FROM kelly_log WHERE match_id IS ? AND market = ? "
+            "AND pick = ? AND odds IS ? AND result IS NULL",
+            (match_id, market, pick, odds)).fetchone()
+        if not dup:
+            conn.execute(
+                "INSERT INTO kelly_log (match_id, market, pick, model_prob, "
+                "implied_prob, kelly_stake, odds, result) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                (match_id, market, pick, model_prob, implied_prob,
+                 kelly_stake, odds))
+            conn.commit()
+    finally:
+        conn.close()
+
+
+def _settle_pick(market, pick, hg, ag, hh=None, ha=None):
+    """1 = win, 0 = loss, 2 = push, None = cannot settle yet."""
+    market = (market or "").upper()
+    pick = (pick or "").strip()
+    if market == "1H":
+        if hh is None or ha is None:
+            return None
+        hg, ag = hh, ha
+    if hg is None or ag is None:
+        return None
+    total = hg + ag
+    if market == "1X2" or market == "1H":
+        if "HOME" in pick.upper() or pick in ("1", "Home win"):
+            return 1 if hg > ag else 0
+        if "AWAY" in pick.upper() or pick in ("2", "Away win"):
+            return 1 if ag > hg else 0
+        if pick.upper() == "DRAW" or pick.upper() == "X":
+            return 1 if hg == ag else 0
+        return None
+    if market == "O/U":
+        m = re.search(r"(\d+(?:\.\d+)?)", pick)
+        if not m:
+            return None
+        line = float(m.group(1))
+        over = total > line
+        if pick.upper().startswith("OVER"):
+            return 1 if over else 0
+        if pick.upper().startswith("UNDER"):
+            return 0 if over else 1
+        return None
+    if market == "BTTS":
+        both = hg > 0 and ag > 0
+        if pick.upper() == "YES":
+            return 1 if both else 0
+        if pick.upper() == "NO":
+            return 0 if both else 1
+        return None
+    if market == "DNB":
+        if hg == ag:
+            return 2
+        if "HOME" in pick.upper():
+            return 1 if hg > ag else 0
+        if "AWAY" in pick.upper():
+            return 1 if ag > hg else 0
+        return None
+    if market == "DC":
+        p = pick.upper().replace(" ", "")
+        if hg == ag:
+            return 1 if "X" in p else 0
+        if hg > ag:
+            return 1 if "1" in p else 0
+        return 1 if "2" in p else 0
+    return None
+
+
+def settle_kelly_log():
+    """Resolve unsettled kelly_log rows whose match has a final score.
+    Returns the number of rows settled this call."""
+    conn = get_db()
+    settled = 0
+    try:
+        rows = conn.execute(
+            "SELECT id, match_id, market, pick FROM kelly_log "
+            "WHERE result IS NULL AND match_id IS NOT NULL").fetchall()
+        for r in rows:
+            m = conn.execute(
+                "SELECT actual_home_goals, actual_away_goals, "
+                "ht_home_goals, ht_away_goals FROM matches WHERE id = ?",
+                (r["match_id"],)).fetchone()
+            if not m:
+                continue
+            res = _settle_pick(r["market"], r["pick"],
+                               m["actual_home_goals"], m["actual_away_goals"],
+                               m["ht_home_goals"], m["ht_away_goals"])
+            if res is not None:
+                conn.execute("UPDATE kelly_log SET result = ? WHERE id = ?",
+                             (res, r["id"]))
+                settled += 1
+        if settled:
+            conn.commit()
+    finally:
+        conn.close()
+    return settled
 
 
 # ── External signal measurement ─────────────────────────────────────────────

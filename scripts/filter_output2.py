@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from report_paths import stamped_path
-from scripts.filter_output import _house_blocked
+from scripts.filter_output import _house_blocked, _script_or_end
 
 PRED_DIR = Path(__file__).resolve().parent.parent / "predictions"
 
@@ -39,7 +39,8 @@ def main(src=None, dst=None):
 
     blocks = []
     for i, (start, fid) in enumerate(card_starts):
-        end = card_starts[i + 1][0] if i + 1 < len(card_starts) else html.find("<script>", start)
+        end = (card_starts[i + 1][0] if i + 1 < len(card_starts)
+               else _script_or_end(html, start))
         blocks.append(html[start:end])
 
     kept = []
@@ -53,7 +54,7 @@ def main(src=None, dst=None):
 
     first_start = card_starts[0][0] if card_starts else 0
     head = html[:first_start]
-    script_idx = html.find("<script>", card_starts[-1][0]) if card_starts else len(html)
+    script_idx = _script_or_end(html, card_starts[-1][0]) if card_starts else len(html)
     tail = html[script_idx:]
 
     import datetime

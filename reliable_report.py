@@ -1089,6 +1089,9 @@ def build_rows(results: Iterable[dict], ledger: Optional[dict]) -> List[dict]:
             "warnings": [_flag_text(f) for f in (res.get("_warnings") or [])],
             "best": best,
             "alternatives": alternatives[:3],
+            # Expected goals data from the database
+            "home_xg": res.get("home_squad_xg") or res.get("home_xg_proxy") or res.get("_exp_goals", [None, None])[0],
+            "away_xg": res.get("away_squad_xg") or res.get("away_xg_proxy") or None,
         })
     order = {TIER_RELIABLE: 0, TIER_WATCH: 1, TIER_HELD: 2}
     rows.sort(key=lambda r: (order[r["tier"]],
@@ -1451,7 +1454,8 @@ def _table(rows: List[dict], compact: bool = False) -> str:
     out = ["<table><tr><th>Match</th><th>League</th><th>Selection</th>",
            "<th title='Best selection on this fixture across every market the feed prices — tier first (RELIABLE over WATCH over HELD), then expected value within that tier, and only if the EV is positive; a fixture where nothing prices positive says \"no +EV selection\" instead. Not restricted to 1/X/2 — a BTTS or goal-line price can be the value even when the model leads with something else. Shown on suppressed rows too: a fixture whose primary is HELD can still carry a selection that clears the gate.'>Best bet</th>",
            "<th>Conf.</th><th>Model prob</th><th>Measured hit rate</th>",
-           "<th>Base</th><th title='The historical edge of this BUCKET over its base rate. It is identical for every pick in the same bucket, so it says nothing about how good this particular match is — rank by model probability.'>Bucket edge</th><th>Tier</th>"]
+           "<th>Base</th><th title='The historical edge of this BUCKET over its base rate. It is identical for every pick in the same bucket, so it says nothing about how good this particular match is — rank by model probability.'>Bucket edge</th><th>Tier</th>",
+           "<th>H xG</th><th>A xG</th>"]
     if not compact:
         out.append("<th>Notes</th>")
     out.append("</tr>")
@@ -1500,6 +1504,8 @@ def _table(rows: List[dict], compact: bool = False) -> str:
             f"<td class='mono'>{_pts(v['edge_pts'])}</td>"
             f"<td><span class='badge {badge}'>{r['tier']}</span>"
             f"<div class='tiny muted'>{e(v['reason'])}</div></td>"
+            f"<td class='mono'>{_pct(r.get('home_xg'))}</td>"
+            f"<td class='mono'>{_pct(r.get('away_xg'))}</td>"
             f"{'<td>' + notes + '</td>' if not compact else ''}</tr>")
     out.append("</table>")
     return "".join(out)
@@ -1567,13 +1573,37 @@ def _best_cell(best: Optional[dict], esc) -> str:
 # Entry point
 # --------------------------------------------------------------------------
 
+def slip_path_for(picks_path: Path) -> Path:
+    """The slip that belongs to one picks report.
+
+    ``picks_<ts>.html`` pairs with ``slip_<ts>.html`` so both files describe
+    the same run.  The fixed ``progress.html`` live view pairs with
+    ``progress_slip.html``.  Pairing by name (rather than stamping the slip
+    separately) is what keeps a run from leaving two half-matching files.
+    """
+    name = picks_path.name
+    if "picks" in name:
+        return picks_path.with_name(name.replace("picks", "slip", 1))
+    return picks_path.with_name(f"{picks_path.stem}_slip{picks_path.suffix}")
+
+
 def write_report(results: Iterable[dict], out_path: Path, label: str = "run",
                  source: str = "", show_held: bool = True,
-                 auto_rebuild: bool = True) -> Path:
+                 auto_rebuild: bool = True, stamp: bool = True) -> Path:
     """Build the ledger if needed, classify the results, write the HTML.
 
     ``results`` is the list of prediction dicts the pipeline already produces.
     Returns the written path.
+
+    ``stamp=True`` gives the report a fresh timestamped name (a new file per
+    completed run).  ``stamp=False`` writes exactly ``out_path`` and is used by
+    the live progress view, which must refresh one file in place instead of
+    leaving a partial ``picks_*``/``slip_*`` pair every 50 matches.
+
+    The index is deliberately *not* rewritten here: a progress write must not
+    repoint ``index.html`` at a half-finished report, and the final write needs
+    the card/bettor paths to link one coherent run.  ``predict._write_html``
+    calls :func:`write_index` once the whole run is on disk.
     """
     ledger = load_ledger()
     stale = ledger_is_stale(ledger)
@@ -1582,15 +1612,15 @@ def write_report(results: Iterable[dict], out_path: Path, label: str = "run",
         ledger = load_ledger()
 
     rows = build_rows(results, ledger)
-    # Stamp the output name so this run's report never replaces an earlier
-    # run's report with the same base name.
-    out_path = stamped_path(out_path)
+    # Stamp the output name so a completed run's report never replaces an
+    # earlier run's report with the same base name.
+    if stamp:
+        out_path = stamped_path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(render_html(rows, ledger, {
         "label": label, "source": source, "show_held": show_held,
     }))
-    write_slip(rows, out_path)
-    write_index(out_path.parent)
+    write_slip(rows, slip_path_for(out_path), stamp=False, picks_path=out_path)
     return out_path
 
 
@@ -1620,8 +1650,9 @@ code { background:#1e293b; border:1px solid #334155; border-radius:4px;
 <h1>&#9917; Predictions</h1>
 <p class="sub">Every prediction run writes three files: <code>picks.html</code>
 (the gated report), the full card view (<code>latest.html</code>, or
-<code>&lt;Team&gt;.html</code> for a single match) and <code>bettor.html</code>
-(the staking card). picks.html is gated on measured historical performance, not
+<code>&lt;Team&gt;.html</code> for a single match), and <code>slip.html</code>
+(the RELIABLE consensus subset).
+picks.html is gated on measured historical performance, not
 on the model's own stated probability: every pick is shown with how often that
 exact selection has actually landed, and picks with no edge over their base rate
 are not recommended.</p>
@@ -1670,20 +1701,27 @@ def _latest_stamp(pred_dir: Path, base: str) -> Optional[Path]:
     return latest_stamp(pred_dir, base)
 
 
-def write_index(pred_dir: Path) -> Path:
-    """Point ``predictions/index.html`` at the one report that matters.
+def write_index(pred_dir: Path,
+                picks: Optional[Path] = None,
+                card: Optional[Path] = None,
+                bettor: Optional[Path] = None,
+                slip: Optional[Path] = None) -> Path:
+    """Point ``predictions/index.html`` at one coherent, completed run.
 
     predictions/ is gitignored, so this is generated alongside the report
     rather than committed -- a fresh clone gets it on its first run.
 
-    The report files themselves are timestamped per run, so the index links at
-    the newest ``picks_<ts>.html`` / ``latest_<ts>.html`` / ``bettor_<ts>.html`` /
-    ``slip_<ts>.html`` that actually exist rather than at a fixed name.
+    The report files themselves are timestamped per run, so an explicit path
+    (when the caller knows which run it just wrote) is preferred over "newest
+    file on disk": a progress refresh or an interrupted run must never become
+    the index target, and the three links must not be mixed across runs.  With
+    no explicit paths this falls back to the newest timestamped file of each
+    type, which is only correct for a finished run.
     """
-    picks_file = _latest_stamp(pred_dir, "picks") or pred_dir / "picks.html"
-    card_file = _latest_stamp(pred_dir, "latest") or pred_dir / "latest.html"
-    bettor_file = _latest_stamp(pred_dir, "bettor") or pred_dir / "bettor.html"
-    slip_file = _latest_stamp(pred_dir, "slip") or pred_dir / "slip.html"
+    picks_file = picks or _latest_stamp(pred_dir, "picks") or pred_dir / "picks.html"
+    card_file = card or _latest_stamp(pred_dir, "latest") or pred_dir / "latest.html"
+    bettor_file = bettor or _latest_stamp(pred_dir, "bettor") or pred_dir / "bettor.html"
+    slip_file = slip or _latest_stamp(pred_dir, "slip") or pred_dir / "slip.html"
 
     p = pred_dir / "index.html"
     html_out = (
@@ -1754,12 +1792,17 @@ __TABLE__
 """
 
 
-def write_slip(rows: List[dict], out_path: Path) -> Path:
+def write_slip(rows: List[dict], out_path: Path, stamp: bool = True,
+               picks_path: Optional[Path] = None) -> Path:
     """Write the timestamped consensus slip for this run (beside the picks report).
 
     A row qualifies when it is RELIABLE tier, has a best bet that is not
     ``no_value``, and that best bet matches the row's primary market+pick
     (which is what latest_<ts>.html shows).
+
+    ``stamp=False`` writes exactly ``out_path``; :func:`write_report` uses it
+    to pair the slip with the picks report it just wrote.  ``picks_path`` names
+    that report in the slip's prose (it is otherwise derived from ``out_path``).
     """
     agree = []
     for r in rows:
@@ -1806,16 +1849,21 @@ def write_slip(rows: List[dict], out_path: Path) -> Path:
             + "".join(rows_html) + "</table>"
         )
 
-    out = stamped_path(out_path.parent / "slip.html")
+    if stamp:
+        out = stamped_path(out_path.parent / "slip.html")
+    else:
+        out = out_path
+    out.parent.mkdir(parents=True, exist_ok=True)
+    source_name = (picks_path or out_path).name
     card = latest_stamp(out_path.parent, "latest") or out_path.parent / "latest.html"
     out.write_text(
         SLIP_HTML
         .replace("__TABLE__", table)
-        .replace("<b>picks.html</b>", f"<b>{out_path.name}</b>")
+        .replace("<b>picks.html</b>", f"<b>{source_name}</b>")
         .replace("<b>latest.html</b>", f"<b>{card.name}</b>")
-        .replace("(<code>picks.html</code>)", f"(<code>{out_path.name}</code>)")
+        .replace("(<code>picks.html</code>)", f"(<code>{source_name}</code>)")
         .replace("(<code>latest.html</code>)", f"(<code>{card.name}</code>)")
-        .replace("Generated from picks.html", f"Generated from {out_path.name}")
+        .replace("Generated from picks.html", f"Generated from {source_name}")
     )
     return out
 

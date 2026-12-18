@@ -169,6 +169,31 @@ FEATURE_NAMES = [
     "elo_diff",                    # home Elo − away Elo, home advantage included
     "elo_home",                    # home team Elo before the match
     "elo_away",                    # away team Elo before the match
+    # Previous ML O/U output. NOTE: `ml_prob_over` is itself a forecast of
+    # `t2`; using it as a learned input is target-leakage-prone.
+    "ml_prob_over",                # previous ML P(Over 2.5), neutral 0.5 if unknown
+    "ml_prob_under",               # previous ML P(Under 2.5), neutral 0.5 if unknown
+    # ── Forebet goal-line rates (direct O/U signal) ──
+    # These were populated on ~98% of resolved matches but the O/U heads never
+    # saw them. Production-style holdout (train < 2026-09-01, score the 18,289
+    # later matches): O/U 2.5 log-loss 0.6754 -> 0.6717, Brier 0.2413 ->
+    # 0.2395, accuracy 57.2% -> 58.3%; Over 1.5 0.5493 -> 0.5461 and Over 3.5
+    # 0.6271 -> 0.6233, with 1X2 unchanged-or-better (1.0302 -> 1.0287).
+    # Mutual information selects the 2.5 group on merit; forcing all nine into
+    # the 50-slot budget displaced independent 1X2 features and cost 1X2
+    # log-loss, so they are deliberately not in OU_FORCE_FEATURES. Forebet
+    # percentages are unaffected by the broken odds columns described in
+    # AGENTS.md. Appended last so existing indices (and
+    # POST_MATCH_FEATURES = {61,62,63}) keep their meaning.
+    "fb_over25_pct",               # Forebet match P(Over 2.5), 0..1
+    "home_over25_pct",             # home team's share of matches over 2.5
+    "away_over25_pct",             # away team's share of matches over 2.5
+    "team_over25_avg",             # mean of the two team rates
+    "team_over25_diff",            # home rate − away rate
+    "home_over15_pct",             # home team's share of matches over 1.5
+    "away_over15_pct",
+    "home_over35_pct",             # home team's share of matches over 3.5
+    "away_over35_pct",
 ]
 
 # Features that carry information only available AFTER the match (half-time
@@ -226,6 +251,14 @@ OU_FORCE_FEATURE_NAMES = frozenset({
     "home_sot_pct", "away_sot_pct",
     "home_xg_proxy", "away_xg_proxy",
     "common_btts_rate",
+    # Forebet's own goal-line rates are forecasts, not results, so they are
+    # market features. They are *not* force-selected: mutual information picks
+    # the Over 2.5 group on merit and forcing all nine displaced independent
+    # 1X2 features (walk-forward 1X2 log-loss +0.0035).
+    "fb_over25_pct", "home_over25_pct", "away_over25_pct",
+    "team_over25_avg", "team_over25_diff",
+    "home_over15_pct", "away_over15_pct",
+    "home_over35_pct", "away_over35_pct",
 })
 OU_FORCE_FEATURES = frozenset(
     i for i, name in enumerate(FEATURE_NAMES) if name in OU_FORCE_FEATURE_NAMES
@@ -818,6 +851,34 @@ def extract_features_from_db_row(row: dict) -> np.ndarray:
     # predictions use the team's current rating from the results history).
     f.extend(_elo_features_for_row(row))
 
+    # Previous ML O/U output as a feature. This is target-leakage-prone for
+    # `rf_model_ou`; retained because explicitly requested, neutral 0.5 unknown.
+    _ml_over = row.get("ml_prob_over")
+    _ml_under = row.get("ml_prob_under")
+    _ml_over = 0.5 if _ml_over is None else float(_ml_over)
+    _ml_under = (1.0 - _ml_over) if _ml_under is None else float(_ml_under)
+    f.append(_ml_over)
+    f.append(_ml_under)
+
+    # ── Forebet goal-line rates ──
+    # Values are 0-100 percentages in history.db; models see 0..1. Neutral
+    # defaults are the measured all-time base rates, not invented constants.
+    def _rate(key: str, default: float) -> float:
+        value = row.get(key)
+        return float(value) / 100.0 if value is not None else default
+
+    f.append(_rate("forebet_over25_pct", 0.548))
+    home_o25 = _rate("home_over25_pct", 0.548)
+    away_o25 = _rate("away_over25_pct", 0.548)
+    f.append(home_o25)
+    f.append(away_o25)
+    f.append((home_o25 + away_o25) / 2.0)
+    f.append(home_o25 - away_o25)
+    f.append(_rate("home_over15_pct", 0.767))
+    f.append(_rate("away_over15_pct", 0.767))
+    f.append(_rate("home_over35_pct", 0.338))
+    f.append(_rate("away_over35_pct", 0.338))
+
     return np.array(f, dtype=np.float32)
 
 
@@ -1044,6 +1105,25 @@ def extract_features_from_game_record(r: dict) -> np.ndarray:
     f[FEATURE_NAMES.index("elo_home")] = ELO_INIT
     f[FEATURE_NAMES.index("elo_away")] = ELO_INIT
 
+    # No previous ML O/U forecast in game records; neutral 0.5.
+    # Use name lookups: the new Forebet rate features are appended after these
+    # two, so `len(FEATURE_NAMES) - 2` would no longer point at ml_prob_over.
+    f[FEATURE_NAMES.index("ml_prob_over")] = 0.5
+    f[FEATURE_NAMES.index("ml_prob_under")] = 0.5
+
+    # No Forebet goal-line rates in game records; use measured base rates.
+    for _name, _default in (
+        ("fb_over25_pct", 0.548),
+        ("home_over25_pct", 0.548),
+        ("away_over25_pct", 0.548),
+        ("team_over25_avg", 0.548),
+        ("team_over25_diff", 0.0),
+        ("home_over15_pct", 0.767),
+        ("away_over15_pct", 0.767),
+        ("home_over35_pct", 0.338),
+        ("away_over35_pct", 0.338),
+    ):
+        f[FEATURE_NAMES.index(_name)] = _default
     return f
 
 
@@ -1148,15 +1228,19 @@ class MLPredictor:
               feature_indices: Optional[np.ndarray] = None,
               y_btts: Optional[np.ndarray] = None,
               y_ou15: Optional[np.ndarray] = None,
-              y_ou35: Optional[np.ndarray] = None):
+              y_ou35: Optional[np.ndarray] = None,
+              ou_calibration_method: Optional[str] = None):
         """Train all models with optional sample weights and probability calibration.
 
         When feature_indices is provided, only those features are used for
         training. This prevents the model from over-relying on market odds.
 
-        O/U classifiers are calibrated with isotonic regression (sigmoid cannot
-        express the S-shaped bucket errors seen in small-league O/U buckets);
-        1X2/BTTS/line heads keep sigmoid unless told otherwise.
+        1X2 and BTTS use Platt (sigmoid) calibration. O/U heads are left raw
+        by default: isotonic calibration was measured to make O/U log-loss
+        worse out-of-sample (Sep–Nov 2026, 18,289 matches: 0.6697 raw ->
+        0.6736 isotonic), and the raw ensemble is already well calibrated
+        (predicted 53.6% Over vs 54.7% realised). Pass
+        ``ou_calibration_method="isotonic"`` to opt back in for comparison.
         """
         n = len(X)
         if n < 100:
@@ -1356,9 +1440,7 @@ class MLPredictor:
 
         # Probability calibration on held-out set
         if calibration_method and X_calib is not None and len(X_calib) >= 50:
-            ou_cal_method = "isotonic" if n >= 2000 else calibration_method
-            print(f"   Calibrating probabilities using {calibration_method} "
-                  f"(O/U: {ou_cal_method})...")
+            print(f"   Calibrating 1X2/BTTS with {calibration_method}...")
             # 1X2 calibration
             self.cal_rf_1x2 = self._calibrate_classifier(
                 self.rf_model_1x2, X_calib, y1_calib, method=calibration_method)
@@ -1368,16 +1450,21 @@ class MLPredictor:
                 self.xgb_model_1x2, X_calib, y1_calib, method=calibration_method)
             self.cal_lgb_1x2 = self._calibrate_classifier(
                 self.lgb_model_1x2, X_calib, y1_calib, method=calibration_method)
-            # O/U calibration (isotonic: sigmoid cannot express bucket-level
-            # S-shaped errors — the small-league Over 1/3/4 failure mode)
-            self.cal_rf_ou = self._calibrate_classifier(
-                self.rf_model_ou, X_calib, y2_calib, method=ou_cal_method)
-            self.cal_gb_ou = self._calibrate_classifier(
-                self.gb_model_ou, X_calib, y2_calib, method=ou_cal_method)
-            self.cal_xgb_ou = self._calibrate_classifier(
-                self.xgb_model_ou, X_calib, y2_calib, method=ou_cal_method)
-            self.cal_lgb_ou = self._calibrate_classifier(
-                self.lgb_model_ou, X_calib, y2_calib, method=ou_cal_method)
+            # O/U calibration is opt-in (see docstring): raw probabilities won
+            # every walk-forward fold after the Forebet goal-line features.
+            if ou_calibration_method:
+                print(f"   Calibrating O/U heads with {ou_calibration_method}...")
+                self.cal_rf_ou = self._calibrate_classifier(
+                    self.rf_model_ou, X_calib, y2_calib, method=ou_calibration_method)
+                self.cal_gb_ou = self._calibrate_classifier(
+                    self.gb_model_ou, X_calib, y2_calib, method=ou_calibration_method)
+                self.cal_xgb_ou = self._calibrate_classifier(
+                    self.xgb_model_ou, X_calib, y2_calib, method=ou_calibration_method)
+                self.cal_lgb_ou = self._calibrate_classifier(
+                    self.lgb_model_ou, X_calib, y2_calib, method=ou_calibration_method)
+            else:
+                self.cal_rf_ou = self.cal_gb_ou = self.cal_xgb_ou = self.cal_lgb_ou = None
+                print("   O/U heads left raw (isotonic hurt walk-forward log-loss)")
             # BTTS calibration
             self.cal_rf_btts = self._calibrate_classifier(
                 self.rf_model_btts, X_calib, yb_calib, method=calibration_method) \
@@ -1391,23 +1478,30 @@ class MLPredictor:
             self.cal_lgb_btts = self._calibrate_classifier(
                 self.lgb_model_btts, X_calib, yb_calib, method=calibration_method) \
                 if self.lgb_model_btts is not None else None
-            # Line-head calibration
+            # Line-head calibration follows the O/U choice: raw unless the
+            # caller explicitly opts into calibration.
             _m15 = getattr(self, "lgb_model_ou15", None)
             _m35 = getattr(self, "lgb_model_ou35", None)
-            self.cal_lgb_ou15 = self._calibrate_classifier(
-                _m15, X_calib, y15_calib, method=calibration_method) if _m15 is not None else None
-            self.cal_lgb_ou35 = self._calibrate_classifier(
-                _m35, X_calib, y35_calib, method=calibration_method) if _m35 is not None else None
+            if ou_calibration_method:
+                self.cal_lgb_ou15 = self._calibrate_classifier(
+                    _m15, X_calib, y15_calib, method=ou_calibration_method) \
+                    if _m15 is not None else None
+                self.cal_lgb_ou35 = self._calibrate_classifier(
+                    _m35, X_calib, y35_calib, method=ou_calibration_method) \
+                    if _m35 is not None else None
+            else:
+                self.cal_lgb_ou15 = self.cal_lgb_ou35 = None
             n_cal = sum(1 for c in [self.cal_rf_1x2, self.cal_gb_1x2, self.cal_xgb_1x2, self.cal_lgb_1x2,
                                     self.cal_rf_ou, self.cal_gb_ou, self.cal_xgb_ou, self.cal_lgb_ou,
                                     self.cal_rf_btts, self.cal_gb_btts, self.cal_xgb_btts, self.cal_lgb_btts,
                                     self.cal_lgb_ou15, self.cal_lgb_ou35] if c is not None)
-            n_total = 8 + (4 if self.rf_model_btts is not None else 0) \
-                + (1 if getattr(self, "lgb_model_ou15", None) is not None else 0) \
-                + (1 if getattr(self, "lgb_model_ou35", None) is not None else 0)
+            n_total = 4 + (4 if self.rf_model_btts is not None else 0)
+            if ou_calibration_method:
+                n_total += 4
+                n_total += 2 if _m15 is not None and _m35 is not None else 0
             print(f"   Calibrated {n_cal}/{n_total} classifiers")
             self.calibration_method = calibration_method
-            self.calibration_method_ou = ou_cal_method
+            self.calibration_method_ou = ou_calibration_method
         else:
             self.cal_rf_1x2 = self.cal_gb_1x2 = self.cal_xgb_1x2 = self.cal_lgb_1x2 = None
             self.cal_rf_ou = self.cal_gb_ou = self.cal_xgb_ou = self.cal_lgb_ou = None
@@ -1546,7 +1640,16 @@ class MLPredictor:
         return sum(probas) / len(probas)
 
     def predict_proba_line(self, X: np.ndarray, line: str) -> Optional[float]:
-        """Return P(Over) for a per-line head ('ou15' or 'ou35'), or None."""
+        """Return P(Over) for a per-line head ('ou15', 'ou25' or 'ou35').
+
+        ``ou25`` is the primary O/U ensemble (all four base models trained on
+        Over 2.5); 1.5 and 3.5 are the auxiliary single-model heads. Exposing
+        2.5 through the same interface lets callers treat it as a named line
+        instead of a special case.
+        """
+        if line == "ou25":
+            proba = self.predict_proba_ou(X)
+            return float(proba[0][1]) if proba is not None else None
         model = getattr(self, f"lgb_model_{line}", None)
         if model is None:
             return None
@@ -1605,6 +1708,10 @@ class MLPredictor:
             p_yes = float(p_btts[0][1])
             result["ml_prob_btts_yes"] = p_yes
             result["ml_prob_btts_no"] = 1.0 - p_yes
+        p25 = self.predict_proba_line(fv, "ou25")
+        if p25 is not None:
+            result["ml_prob_over25"] = p25
+            result["ml_prob_under25"] = 1.0 - p25
         p15 = self.predict_proba_line(fv, "ou15")
         if p15 is not None:
             result["ml_prob_over15"] = p15
@@ -1642,8 +1749,13 @@ class MLPredictor:
                             ("cal_xgb_btts", self.cal_xgb_btts), ("cal_lgb_btts", self.cal_lgb_btts),
                             ("cal_lgb_ou15", getattr(self, "cal_lgb_ou15", None)),
                             ("cal_lgb_ou35", getattr(self, "cal_lgb_ou35", None))]:
+            target = path / f"{name}.joblib"
             if model is not None:
-                joblib.dump(model, path / f"{name}.joblib")
+                joblib.dump(model, target)
+            elif target.exists():
+                # A head that is now raw (or absent) must not leave an old
+                # calibration file behind for the next load to pick up.
+                target.unlink()
         meta = {
             "is_trained": self.is_trained,
             "training_examples": self.training_examples,
@@ -1757,13 +1869,19 @@ class MLPredictor:
             meta = json.load(f)
         ml.is_trained = meta["is_trained"]
         ml.training_examples = meta["training_examples"]
-        # Out-of-sample Over 2.5 calibration map (scripts/fit_ou_platt.py).
-        # It is kept in its own file so retraining does not erase it.
+        # Optional Over 2.5 Platt map (scripts/fit_ou_platt.py). The old map
+        # was fitted with random KFold on its own evaluation window; walk-
+        # forward Sep/Oct 2026 showed it now sharpens already-calibrated
+        # probabilities and raises log-loss (0.673 -> 0.700 on Sep), so a map
+        # is loaded only when it declares a positive chronological holdout
+        # gain. Raw probabilities are the default.
         _platt_path = path / "ou_platt.json"
+        ml.ou_platt = None
         if _platt_path.exists():
             try:
                 _pl = json.loads(_platt_path.read_text())
-                ml.ou_platt = (float(_pl["a"]), float(_pl["b"]))
+                if _pl.get("active") is True and _pl.get("validated_logloss_gain", 0) > 0:
+                    ml.ou_platt = (float(_pl["a"]), float(_pl["b"]))
             except (KeyError, ValueError, json.JSONDecodeError):
                 ml.ou_platt = None
         ml.accuracy_1x2 = meta.get("accuracy_1x2", 0.0)
@@ -1773,6 +1891,12 @@ class MLPredictor:
         ml.cv_accuracy_ou = meta.get("cv_accuracy_ou", 0.0)
         ml.calibration_method = meta.get("calibration_method", None)
         ml.calibration_method_ou = meta.get("calibration_method_ou", None)
+        if ml.calibration_method_ou is None:
+            # Retraining with raw O/U heads writes None here, but an older
+            # artifact directory can still hold isotonic files. Loading those
+            # would silently undo the measured choice, so meta wins.
+            ml.cal_rf_ou = ml.cal_gb_ou = ml.cal_xgb_ou = ml.cal_lgb_ou = None
+            ml.cal_lgb_ou15 = ml.cal_lgb_ou35 = None
         # Load feature selection indices (None means use all features)
         fi = meta.get("feature_indices")
         ml.feature_indices = np.array(fi, dtype=np.int32) if fi else None
@@ -2135,9 +2259,12 @@ def ensemble_predict(
             from database import get_ml_league_accuracy
             ml_acc = get_ml_league_accuracy(league_key, _ml_mkt, min_samples=5)
             ml_total = ml_acc.get("ml_total", 0)
-            if ml_total >= 5 and ml_acc.get("use_ml"):
+            if ml_total >= 5 and ml_acc.get("use_ml") and league_key != "default":
                 ml_effective_weight = w_ml
-            elif ml_total >= 5 and not ml_acc.get("use_ml"):
+            elif ml_total >= 5:
+                # "default" is a pooled bucket of unrelated competitions, not a
+                # league — its use_ml verdict averages away per-league signal,
+                # so it earns the same damped weight as a measured loss.
                 ml_effective_weight = w_ml * 0.3  # reduce but don't kill ML
             else:
                 # Unknown league — use ML at full weight if model is trained
@@ -2232,7 +2359,9 @@ def ensemble_predict(
                 from database import get_ml_league_accuracy
                 ml_acc = get_ml_league_accuracy(
                     league or data.get("league", "default"), mkt, min_samples=5)
-                if ml_acc.get("ml_total", 0) >= 5 and not ml_acc.get("use_ml"):
+                _lkey = league or data.get("league", "default")
+                if (ml_acc.get("ml_total", 0) >= 5
+                        and (not ml_acc.get("use_ml") or _lkey == "default")):
                     wm *= 0.3
                     total = wp + wm + wf
                     if total > 0:
@@ -2607,7 +2736,9 @@ def select_features(X: np.ndarray, y1: np.ndarray, y2: np.ndarray,
 def train(force: bool = True):
     """Train ML models from available data with time decay and probability calibration.
 
-    Uses Platt scaling (sigmoid) calibration for 1X2/BTTS and isotonic for O/U.
+    Uses Platt scaling (sigmoid) for 1X2/BTTS. O/U heads stay raw: isotonic
+    calibration was measured to raise O/U log-loss out-of-sample, and the raw
+    ensemble is already close to the realised Over rate.
     """
     result = load_training_data(with_weights=True)
     X, y1, y2, yb, y15, y35, sw, dates = result
@@ -2621,7 +2752,7 @@ def train(force: bool = True):
     # Feature selection: pick best features, ensuring independent features
     # are well-represented so the model doesn't just copy market odds, and
     # force-include O/U anchors (league scoring environment + totals).
-    feature_indices = select_features(X, y1, y2, max_features=50, min_independent=30,
+    feature_indices = select_features(X, y1, y2, max_features=55, min_independent=30,
                                       y_btts=yb)
 
     ml = MLPredictor()
