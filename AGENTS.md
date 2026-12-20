@@ -214,10 +214,28 @@ two ways: `pr results` collects them going forward, and
 batches (`--limit`) rather than expecting one sitting.
 
 Because every `1H` bucket is HELD, `_demote_unmeasured_primary` in `predict.py`
-keeps a thin-market candidate (typically a 1H pick) from becoming the card's
-headline pick when a measurable (RELIABLE/WATCH) alternative exists — measured
-on the 18/12 slate, both fixtures where synthesis crowned a 1H primary lost,
-while the full-time outcome the tipster bet won.
+would otherwise swap a thin-market candidate (typically a 1H pick) for a
+measurable (RELIABLE/WATCH) alternative. **1H is now exempt from that swap**:
+its buckets read HELD only because half-time scores are scarce, so the pick is
+kept and `reliable_report` still labels it HELD (shown, not recommended) until
+the HT backfill measures it. The 1H candidate is also no longer capped to Low
+by the old `_cap_conf_if_unmeasured("1H", …)` quarantine, so it is back in the
+candidate list. Measured on the 192 1H rows carrying HT scores, scored against
+the half-time result: **40.6% against a 41.1% HT-Draw base** — at base rate,
+not above it, which is why the gate keeps it HELD.
+
+A HELD *bucket* is not an unmeasured *selection*, though: buckets are keyed by
+confidence as well as market and pick, so `DC 1X @ High` can sit at n=112 while
+`DC 1X` overall carries n=1,871. When the selection survives at some lower
+confidence, `_demote_unmeasured_primary` keeps it and steps the label down
+(`DC 1X: High → Medium-High`, via `_best_measurable_confidence`) instead of
+swapping markets; only a selection unmeasured at *every* confidence — the 1H
+case the rule was written for — is replaced. On the 19/12 slate that
+distinction was the whole difference: all 135 demotions were thin slices of
+measured selections, and the swaps moved those fixtures from 56.7% to 45.4%
+(McNemar p=0.043) while barely moving against each pick's own base rate,
+because `DC` lands 57–76% by definition and 1X2 home ~43%. Regression tests:
+`TestDemoteUnmeasuredPrimary`.
 
 ### Reserve sides can never be RELIABLE
 

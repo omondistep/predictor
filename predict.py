@@ -4000,13 +4000,31 @@ def _cap_conf_if_unmeasured(market: str, pick: str, conf: str) -> str:
         return conf
     if not ledger:
         return conf
-    cur = conf
-    while cur != "Low":
-        tier = _rr.classify_pick(pick, cur, ledger, market=market)["tier"]
-        if tier != _rr.TIER_HELD:
+    # No measurable slice at all still means "Low" here: the caller wants a
+    # label to print, not a signal to change its mind.  ``_demote_...`` is
+    # the caller that needs the difference, hence the None-able helper.
+    return _best_measurable_confidence(market, pick, conf, ledger) or "Low"
+
+
+def _best_measurable_confidence(market: str, pick: str, confidence: str,
+                                ledger):
+    """Highest confidence at or below *confidence* the ledger can measure.
+
+    Returns ``None`` when the selection is unmeasured at *every* confidence,
+    which is the only case where switching markets is justified.  Confidence
+    buckets are measured independently: ``DC 1X @ High`` may carry 112
+    samples while ``DC 1X`` overall carries 1,871 — a thin slice, not an
+    unmeasured selection.
+    """
+    import reliable_report as _rr
+    cur = confidence or "Low"
+    seen = set()
+    while cur not in seen:
+        seen.add(cur)
+        if _rr.classify_pick(pick, cur, ledger, market=market)["tier"] != _rr.TIER_HELD:
             return cur
         cur = _CONF_STEP_DOWN.get(cur, "Low")
-    return "Low"
+    return None
 
 
 def _demote_unmeasured_primary(primary: dict, candidates: list,
@@ -4017,10 +4035,22 @@ def _demote_unmeasured_primary(primary: dict, candidates: list,
     history; anything thinner is HELD — shown, never recommended. When
     synthesis crowns a HELD candidate primary (e.g. a 1H pick whose
     half-time buckets sit at n=18 while HT scores are still scarce), the
-    card's headline pick is one the pipeline itself cannot vouch for. If a
-    non-``_always_show`` candidate's bucket is measurable (RELIABLE or
-    WATCH), swap to the best-ranked measurable one and say so. With no
-    ledger, or when every candidate is equally unmeasured, the pick stands.
+    card's headline pick is one the pipeline itself cannot vouch for.
+
+    A HELD *bucket* is not the same as an unmeasured *selection*, though.  If
+    the selection survives at some lower confidence, keep it and step the
+    label down (``DC 1X: High -> Medium-High``) — the swap only fires for a
+    selection unmeasured at every confidence.  Measured on the 19/12 slate
+    this distinction is the whole difference: all 135 demotions were thin
+    slices of measured selections, and swapping them cost 56.7% -> 45.4% on
+    those fixtures (McNemar p=0.043) while moving almost nothing against each
+    pick's own base rate, because DC lands ~57-76% by definition and 1X2 home
+    ~43%.
+
+    Otherwise, if a non-``_always_show`` candidate's bucket is measurable
+    (RELIABLE or WATCH), swap to the best-ranked measurable one and say so.
+    With no ledger, or when every candidate is equally unmeasured, the pick
+    stands.
     """
     if primary.get("market") in (None, "—"):
         return primary
@@ -4032,12 +4062,33 @@ def _demote_unmeasured_primary(primary: dict, candidates: list,
     if not ledger:
         return primary
 
+    # 1H is exempt: its buckets read HELD only because half-time scores are
+    # scarce, and swapping it for a full-time market was the quarantine that
+    # has been lifted. Everything else still gets the thin-slice / swap logic.
+    if primary.get("market") == "1H":
+        return primary
+
     def _tier(c):
         return _rr.classify_pick(c.get("pick") or "", c.get("confidence") or "",
                                  ledger, market=c.get("market"))["tier"]
 
     if _tier(primary) != _rr.TIER_HELD:
         return primary
+
+    # Thin slice of a measured selection: relabel, don't replace.
+    _conf0 = primary.get("confidence") or ""
+    _stepped = _best_measurable_confidence(primary.get("market") or "",
+                                           primary.get("pick") or "",
+                                           _conf0, ledger)
+    if _stepped is not None and _stepped != _conf0:
+        reasoning.append(
+            f"⚠ Primary confidence stepped down: {primary.get('market')}: "
+            f"{primary.get('pick')} has no measured history at {_conf0} "
+            f"(thin slice); kept the selection at {_stepped}, where the "
+            f"ledger can measure it")
+        primary["confidence"] = _stepped
+        return primary
+
     # ``_always_show`` marks the auto-filled 1X2 completions in
     # analyze_from_data — synthetic confidence, not synthesis output — so they
     # are skipped when real candidates exist.  analyze_ml_only flags every
@@ -5155,12 +5206,14 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
             _h1_conf = "Medium"
     if _h1_conf in ("Near Certain", "High"):
         _h1_conf = "Medium-High"
-    # Quarantine while unmeasurable: with HT scores still scarce every 1H
-    # bucket is HELD in the reliability ledger, so a 1H candidate cannot be
-    # vouched for by history. Cap to Low — which keeps it out of the candidate
-    # list entirely — until the backfill gives the bucket >= min_samples.
-    # Once measurable, the normal thresholds apply again with no code change.
-    _h1_conf = _cap_conf_if_unmeasured("1H", _h1_pick_v, _h1_conf)
+    # 1H is back in the candidate list. It was quarantined here (capped to
+    # Low, which keeps it out of the list entirely) while every 1H bucket sat
+    # under the ledger's min_samples floor. Restored on request: the market is
+    # scored against the half-time score, and `reliable_report` still labels
+    # each 1H bucket HELD until the HT backfill gives it >= min_samples, so
+    # the gated report continues to show rather than recommend these picks.
+    # Measured on the 192 1H rows that carry HT scores: 40.6% against a
+    # 41.1% HT-Draw base — at base rate, not above it.
     if _h1_conf != "Low":
         add("1H", _h1_pick_v, _h1_conf,
             f"first-half model {_h1_prob:.0%} vs {_h1_second:.0%} "
@@ -6264,7 +6317,7 @@ PUBLISH_EVERY = 50
 
 def _write_html(results, all_urls, compare_forebet, high_only,
                 _save_to=None, _title_suffix="", _with_secondaries=False,
-                _primary=False):
+                _primary=False, _open_browser=True):
     """Generate an HTML report of predictions and update index.
 
     *_primary* marks the run's own call. A primary run always writes three
@@ -7582,10 +7635,11 @@ applyFilters();
     # latest_<ts>.html and the other angle reports are never touched.
     if _primary and _save_to:
         _write_run_index(picks_path=picks_path, card=card_path)
-        if picks_path:
-            webbrowser.open(str(picks_path.resolve()))
-        if bettor_path:
-            webbrowser.open(str(bettor_path.resolve()))
+        if _open_browser:
+            if picks_path:
+                webbrowser.open(str(picks_path.resolve()))
+            if bettor_path:
+                webbrowser.open(str(bettor_path.resolve()))
         if picks_path:
             print(f"→ predictions/{picks_path.name}  ({n_rel}/{len(results)} cleared "
                   f"the reliability gate)")
@@ -7596,12 +7650,13 @@ applyFilters();
         return card_path, None, None, None, None
 
     if not WRITE_LEGACY_REPORTS:
-        if picks_path:
-            webbrowser.open(str(picks_path.resolve()))
-        if card_path:
-            webbrowser.open(str(card_path.resolve()))
-        if bettor_path:
-            webbrowser.open(str(bettor_path.resolve()))
+        if _open_browser:
+            if picks_path:
+                webbrowser.open(str(picks_path.resolve()))
+            if card_path:
+                webbrowser.open(str(card_path.resolve()))
+            if bettor_path:
+                webbrowser.open(str(bettor_path.resolve()))
         if picks_path:
             print(f"→ predictions/{picks_path.name}  ({n_rel}/{len(results)} cleared "
                   f"the reliability gate)")
@@ -7622,7 +7677,8 @@ applyFilters();
     if yellow_results:
         yellow_path = pred_dir / "best.html"
         yellow_path = _write_html(yellow_results, all_urls, compare_forebet, high_only=False,
-                     _save_to=yellow_path, _title_suffix=" (Best Picks — Yellow)")
+                     _save_to=yellow_path, _open_browser=_open_browser,
+                     _title_suffix=" (Best Picks — Yellow)")
         log(f"Best-picks (yellow) report: {yellow_path.resolve()} ({len(yellow_results)} matches)")
 
     # ── Consensus-consistent-with-best-pick report ──
@@ -7631,7 +7687,8 @@ applyFilters();
     if consistent_results:
         consistent_path = pred_dir / "consistent.html"
         consistent_path = _write_html(consistent_results, all_urls, compare_forebet, high_only=False,
-                     _save_to=consistent_path, _title_suffix=" (Consensus ↔ Best)")
+                     _save_to=consistent_path, _open_browser=_open_browser,
+                     _title_suffix=" (Consensus ↔ Best)")
         log(f"Consensus↔Best report: {consistent_path.resolve()} ({len(consistent_results)} matches)")
 
     # ── High-conviction (>80%) report ──
@@ -7640,7 +7697,8 @@ applyFilters();
     if high80_results:
         high80_path = pred_dir / "high80.html"
         high80_path = _write_html(high80_results, all_urls, compare_forebet, high_only=False,
-                     _save_to=high80_path, _title_suffix=" (High Conviction >80%)")
+                     _save_to=high80_path, _open_browser=_open_browser,
+                     _title_suffix=" (High Conviction >80%)")
         log(f"High>80% report: {high80_path.resolve()} ({len(high80_results)} matches)")
 
     # ── Bankers report: highest probability-of-success matches, ranked ──
@@ -7659,24 +7717,26 @@ applyFilters();
     if banker_results:
         banker_path = pred_dir / "bankers.html"
         banker_path = _write_html(banker_results, all_urls, compare_forebet, high_only=False,
-                     _save_to=banker_path, _title_suffix=" (Bankers — Highest Success Probability)")
+                     _save_to=banker_path, _open_browser=_open_browser,
+                     _title_suffix=" (Bankers — Highest Success Probability)")
         log(f"Bankers report: {banker_path.resolve()} ({len(banker_results)} matches)")
 
     # ── Auto-open in browser ──
-    if picks_path:
-        webbrowser.open(str(picks_path.resolve()))
-    if report_path:
-        webbrowser.open(str(report_path.resolve()))
-    if yellow_path:
-        webbrowser.open(str(yellow_path.resolve()))
-    if consistent_path:
-        webbrowser.open(str(consistent_path.resolve()))
-    if high80_path:
-        webbrowser.open(str(high80_path.resolve()))
-    if banker_path:
-        webbrowser.open(str(banker_path.resolve()))
-    if bettor_path:
-        webbrowser.open(str(bettor_path.resolve()))
+    if _open_browser:
+        if picks_path:
+            webbrowser.open(str(picks_path.resolve()))
+        if report_path:
+            webbrowser.open(str(report_path.resolve()))
+        if yellow_path:
+            webbrowser.open(str(yellow_path.resolve()))
+        if consistent_path:
+            webbrowser.open(str(consistent_path.resolve()))
+        if high80_path:
+            webbrowser.open(str(high80_path.resolve()))
+        if banker_path:
+            webbrowser.open(str(banker_path.resolve()))
+        if bettor_path:
+            webbrowser.open(str(bettor_path.resolve()))
 
     # ── Best-picks / consensus / high-conviction reports summary ──
     if picks_path:
@@ -8526,7 +8586,8 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
                             high_success_reliable_only: bool = False,
                             high_success_min_market_accuracy: float = 0.0,
                             high_success_min_market_matches: int = 5,
-                            write_high_success: bool = False):
+                            write_high_success: bool = False,
+                            open_reports: bool = True):
     """Read Forebet links, scrape, analyze, store, and output predictions."""
     urls = _read_links_file(links_path)
 
@@ -8583,6 +8644,7 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
             compare_forebet,
             high_only,
             _save_to=batch_path,
+            _open_browser=open_reports,
             _title_suffix=f" — Batch {batch_index} ({len(results_so_far)} matches, running total)",
         )
         log(f"  ✓ Flushed {batch_path.name}  ({len(results_so_far)} matches total so far)")
@@ -8595,6 +8657,7 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
                 compare_forebet,
                 high_only,
                 _save_to=_latest,
+                _open_browser=open_reports,
                 _title_suffix=f" (in progress — {len(results_so_far)}/{len(match_urls)} done)",
             )
 
@@ -9009,23 +9072,21 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
     # Single-link searches write a home-team-named report and must NOT clobber
     # latest_<timestamp>.html (which holds the multi-link run).
     if single_link and len(results) == 1:
-        import webbrowser
         _r0 = results[0]
         _base = re.sub(r'[^\w\s-]', '', _r0.get("home", "match"))
         _base = re.sub(r'\s+', ' ', _base).strip().replace(" ", "_") or "match"
         _single_path = Path(__file__).parent / "predictions" / f"{_base}.html"
         report_path, yellow_path, consistent_path, high80_path, banker_path = _write_html(results, match_urls, compare_forebet, high_only,
-                    _save_to=_single_path, _primary=True,
+                    _save_to=_single_path, _primary=True, _open_browser=False,
                     _title_suffix=f" — {_r0.get('home', '')} vs {_r0.get('away', '')}")
         _single_path = report_path
         log(f"HTML report: {_single_path.resolve()}")
-        webbrowser.open(str(_single_path.resolve()))
         report_path, yellow_path, consistent_path, high80_path, banker_path = _single_path, None, None, None, None
     elif single_link:
         # No usable result for a single-link search — don't touch latest_<ts>.html.
         report_path, yellow_path, consistent_path, high80_path, banker_path = None, None, None, None, None
     else:
-        report_path, yellow_path, consistent_path, high80_path, banker_path = _write_html(results, match_urls, compare_forebet, high_only, _primary=True)
+        report_path, yellow_path, consistent_path, high80_path, banker_path = _write_html(results, match_urls, compare_forebet, high_only, _primary=True, _open_browser=open_reports)
 
     # ── High-success-rate leagues: their own highestsuccess.html ──
     # Score is base-relative: 50 means "at this competition's own base rate",
@@ -9129,6 +9190,7 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
             suffix_bits.append("RELIABLE/WATCH only")
         high_sr_path = _write_html(high_sr_results, match_urls, compare_forebet, high_only=False,
                     _save_to=high_sr_path,
+                    _open_browser=open_reports,
                     _title_suffix=f" (High Success Rate Leagues {' / '.join(suffix_bits)})")
         log(f"High-success-rate leagues report: {high_sr_path.resolve()} "
             f"({len(high_sr_results)} matches from {len(high_sr_leagues)} leagues)")
@@ -9208,8 +9270,9 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
             log(f"High-success summary banner skipped: {e}")
 
         try:
-            import webbrowser
-            webbrowser.open(str(high_sr_path.resolve()))
+            if open_reports:
+                import webbrowser
+                webbrowser.open(str(high_sr_path.resolve()))
         except Exception:
             pass
     elif not write_high_success:
@@ -9725,6 +9788,8 @@ Options:
     parser.add_argument("--high-only", action="store_true", help="Show only confident picks")
     parser.add_argument("--html", action="store_true", help="Output as HTML file (predictions.html)")
     parser.add_argument("--json", action="store_true", help="Output as JSON")
+    parser.add_argument("--no-open", action="store_true",
+                        help="Don't open generated HTML reports in the browser")
     parser.add_argument("--no-compare", action="store_true", help="Skip Forebet comparison")
     parser.add_argument("--no-reasoning", action="store_true", help="Hide reasoning")
     parser.add_argument("--no-ml", "--classic", action="store_true", help="Disable ML-enhanced prediction (use classic model)")
@@ -10037,6 +10102,7 @@ Options:
                 high_success_min_market_accuracy=args.high_success_min_market_accuracy,
                 high_success_min_market_matches=args.high_success_min_market_matches,
                 write_high_success=args.high_success,
+                open_reports=False,
             )
             os.unlink(tmp_path)
         else:
@@ -10057,6 +10123,7 @@ Options:
                 high_success_min_market_accuracy=args.high_success_min_market_accuracy,
                 high_success_min_market_matches=args.high_success_min_market_matches,
                 write_high_success=args.high_success,
+                open_reports=not args.no_open,
             )
     else:
         parser.print_help()

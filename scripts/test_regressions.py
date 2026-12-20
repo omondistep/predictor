@@ -810,6 +810,111 @@ class TestDrawRiskCap(unittest.TestCase):
         self.assertEqual(P._cap_conf_for_draw_risk("Low", 0.40, 0.01), "Low")
 
 
+class TestDemoteUnmeasuredPrimary(unittest.TestCase):
+    """A thin confidence slice is not an unmeasured selection.
+
+    The 19/12 slate demoted 135 of 736 headline picks because one confidence
+    slice sat under the 200-sample floor — DC 1X @ High carried 112 samples
+    while DC 1X overall carried 1,871. The swap moved those fixtures from
+    56.7% to 45.4% (McNemar p=0.043) while changing almost nothing against
+    each pick's own base rate. Only a selection unmeasured at *every*
+    confidence (the 1H case the rule was written for) may be replaced.
+    """
+
+    LEDGER = {
+        "policy": {"min_samples": 200, "credibility_k": 120,
+                   "base_rates": {"rates": {}}},
+        "gate": {
+            # thin slice of a heavily measured selection
+            "DC|1X|High": {"market": "DC", "selection": "1X", "confidence": "High",
+                           "n": 112, "hits": 70, "expected": 0.678,
+                           "publish": False, "reason": "only 112 samples (need 200)"},
+            "DC|1X|Medium-High": {"market": "DC", "selection": "1X",
+                                  "confidence": "Medium-High",
+                                  "n": 367, "hits": 255, "expected": 0.678,
+                                  "publish": True, "reason": "enough history"},
+            # a measurable alternative for the swap
+            "1X2|Home win|Medium": {"market": "1X2", "selection": "Home win",
+                                    "confidence": "Medium",
+                                    "n": 2170, "hits": 940, "expected": 0.4344,
+                                    "publish": True, "reason": "enough history"},
+            # genuinely unmeasured selection: every confidence is thin
+            "1H|Home win|Near Certain": {"market": "1H", "selection": "Home win",
+                                         "confidence": "Near Certain",
+                                         "n": 1, "hits": 1, "expected": 0.3303,
+                                         "publish": False, "reason": "only 1 samples (need 200)"},
+            "1H|Home win|High": {"market": "1H", "selection": "Home win",
+                                 "confidence": "High",
+                                 "n": 5, "hits": 3, "expected": 0.3303,
+                                 "publish": False, "reason": "only 5 samples (need 200)"},
+            "1H|Home win|Medium-High": {"market": "1H", "selection": "Home win",
+                                        "confidence": "Medium-High",
+                                        "n": 12, "hits": 5, "expected": 0.3303,
+                                        "publish": False, "reason": "only 12 samples (need 200)"},
+            "1H|Home win|Medium": {"market": "1H", "selection": "Home win",
+                                   "confidence": "Medium",
+                                   "n": 18, "hits": 7, "expected": 0.3303,
+                                   "publish": False, "reason": "only 18 samples (need 200)"},
+            "1H|Home win|Low": {"market": "1H", "selection": "Home win",
+                                "confidence": "Low",
+                                "n": 3, "hits": 1, "expected": 0.3303,
+                                "publish": False, "reason": "only 3 samples (need 200)"},
+        },
+        "totals": {},
+    }
+
+    def setUp(self):
+        import reliable_report as RR
+        self._RR = RR
+        self._orig_load = RR.load_ledger
+        RR.load_ledger = lambda *a, **k: self.LEDGER
+
+    def tearDown(self):
+        self._RR.load_ledger = self._orig_load
+
+    def test_thin_slice_keeps_the_selection_and_steps_the_label(self):
+        import predict as P
+        primary = {"market": "DC", "pick": "1X", "confidence": "High"}
+        other = {"market": "1X2", "pick": "Home win", "confidence": "Medium"}
+        reasoning = []
+        out = P._demote_unmeasured_primary(primary, [primary, other], reasoning)
+        self.assertIs(out, primary, "measured selection must not be replaced")
+        self.assertEqual(out["confidence"], "Medium-High")
+        self.assertTrue(any("confidence stepped down" in r for r in reasoning))
+        self.assertFalse(any("Primary pick demoted" in r for r in reasoning))
+
+    def test_unmeasured_at_every_confidence_is_still_demoted(self):
+        import predict as P
+        # BTTS with no ledger buckets at all: unmeasured at every confidence.
+        primary = {"market": "BTTS", "pick": "Yes", "confidence": "Medium"}
+        other = {"market": "1X2", "pick": "Home win", "confidence": "Medium"}
+        reasoning = []
+        out = P._demote_unmeasured_primary(primary, [primary, other], reasoning)
+        self.assertIs(out, other, "a selection with no measurable slice must yield")
+        self.assertTrue(any("Primary pick demoted" in r for r in reasoning))
+
+    def test_1h_is_never_demoted(self):
+        """1H reads HELD only because HT scores are scarce; it is not swapped."""
+        import predict as P
+        primary = {"market": "1H", "pick": "Home win", "confidence": "Medium"}
+        other = {"market": "1X2", "pick": "Home win", "confidence": "Medium"}
+        reasoning = []
+        out = P._demote_unmeasured_primary(primary, [primary, other], reasoning)
+        self.assertIs(out, primary, "1H quarantine is lifted: keep the pick")
+        self.assertEqual(out["confidence"], "Medium", "and do not relabel it")
+        self.assertEqual(reasoning, [])
+
+    def test_measurable_primary_is_left_alone(self):
+        import predict as P
+        primary = {"market": "1X2", "pick": "Home win", "confidence": "Medium"}
+        other = {"market": "DC", "pick": "1X", "confidence": "High"}
+        reasoning = []
+        out = P._demote_unmeasured_primary(primary, [primary, other], reasoning)
+        self.assertIs(out, primary)
+        self.assertEqual(out["confidence"], "Medium")
+        self.assertEqual(reasoning, [])
+
+
 class TestOverFourFiveMeasured(unittest.TestCase):
     """Over 4.5 was missing from SELECTIONS: 554 resolved picks went ungated."""
 
@@ -2029,6 +2134,29 @@ class TestTimestampedOutputs(unittest.TestCase):
             again = stamped_path(base)
             self.assertNotEqual(base, again, "a new run must not replace the old file")
             self.assertEqual(base.read_text(), "first run")
+
+
+class TestReportOpening(unittest.TestCase):
+    """Browser auto-open is opt-out, and single-link runs never do it.
+
+    A single-link search is a terminal query: it prints the report paths and
+    must not launch a browser on top of them.  Slate runs keep the old
+    convenience unless --no-open is passed.
+    """
+
+    def test_single_link_run_never_opens_reports(self):
+        import inspect
+        import predict as P
+        self.assertIn("_open_browser=False",
+                      inspect.getsource(P.run_forebet_predictions))
+        self.assertIn("open_reports=False", inspect.getsource(P.main))
+
+    def test_no_open_flag_reaches_slate_runs(self):
+        import inspect
+        import predict as P
+        src = inspect.getsource(P.main)
+        self.assertIn("--no-open", src)
+        self.assertIn("open_reports=not args.no_open", src)
 
 
 class TestReportFileProvenance(unittest.TestCase):
