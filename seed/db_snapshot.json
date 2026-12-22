@@ -1,9 +1,9 @@
 {
-  "generated_at": "2026-12-22T08:13:30",
-  "matches": 31779,
-  "calibration_log": 56818,
+  "generated_at": "2026-12-22T09:06:42",
+  "matches": 41505,
+  "calibration_log": 67985,
   "snapshot": "seed/history.db.gz",
-  "snapshot_bytes": 15115311,
+  "snapshot_bytes": 18623328,
   "restored_by": [
     "scripts/install.sh",
     "scripts/install.ps1"
