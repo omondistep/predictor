@@ -54,6 +54,29 @@ foreach ($f in @("pending_results.json", "leagues_db.json", "predictions.json"))
     }
 }
 
+# ── Database (history.db is gitignored; seed\history.db.gz ships the snapshot) ─
+$dbPath  = Join-Path $DIR "history.db"
+$snapGz  = Join-Path $DIR "seed\history.db.gz"
+$dbCount = 0
+if ((Test-Path $dbPath) -and ((Get-Item $dbPath).Length -gt 0)) {
+    $raw = & $venvPy -c "import sqlite3,sys
+try:
+    print(sqlite3.connect(sys.argv[1]).execute('SELECT COUNT(*) FROM matches').fetchone()[0])
+except Exception:
+    print(0)" $dbPath 2>$null
+    if ($raw) { [int]::TryParse([string]($raw | Select-Object -Last 1), [ref]$dbCount) | Out-Null }
+}
+if ($dbCount -eq 0 -and (Test-Path $snapGz)) {
+    Write-Host "==> Restoring history.db from seed\history.db.gz..."
+    Remove-Item "$dbPath-wal", "$dbPath-shm" -ErrorAction SilentlyContinue
+    $in  = [System.IO.File]::OpenRead($snapGz)
+    $gz  = New-Object System.IO.Compression.GzipStream($in, [System.IO.Compression.CompressionMode]::Decompress)
+    $out = [System.IO.File]::Create($dbPath)
+    $gz.CopyTo($out)
+    $out.Close(); $gz.Close(); $in.Close()
+    Write-Host ("    restored history.db ({0:N1} MB)" -f ((Get-Item $dbPath).Length / 1MB))
+}
+
 # ── ML models (trained models ship in git; only retrain if broken/missing) ─
 if (Test-Path "$DIR\ml_models\ml_predictor\meta.json") {
     Write-Host "==> Verifying ML models..."

@@ -72,6 +72,26 @@ for f in pending_results.json leagues_db.json predictions.json; do
     fi
 done
 
+# ── Database (history.db is gitignored; seed/history.db.gz ships the snapshot) ─
+DB_COUNT=0
+if [ -s "$DIR/history.db" ]; then
+    DB_COUNT="$("$VENV_PY" - "$DIR/history.db" <<'PY' 2>/dev/null || echo 0
+import sqlite3, sys
+try:
+    print(sqlite3.connect(sys.argv[1]).execute(
+        "SELECT COUNT(*) FROM matches").fetchone()[0])
+except Exception:
+    print(0)
+PY
+)"
+fi
+if [ "${DB_COUNT:-0}" = "0" ] && [ -f "$DIR/seed/history.db.gz" ]; then
+    echo "==> Restoring history.db from seed/history.db.gz..."
+    rm -f "$DIR/history.db-wal" "$DIR/history.db-shm"
+    gzip -dc "$DIR/seed/history.db.gz" > "$DIR/history.db"
+    echo "    restored history.db ($(du -h "$DIR/history.db" | cut -f1))"
+fi
+
 # ── ML models (trained models ship in git; only retrain if broken/missing) ──
 if [ -f "$DIR/ml_models/ml_predictor/meta.json" ]; then
     echo "==> Verifying ML models..."

@@ -774,7 +774,9 @@ Cron (scheduled by pr)     → Runs auto_retrain() after 18h
 
 | File | Purpose |
 |------|---------|
-| `history.db` | All predictions + results + calibration data |
+| `history.db` | All predictions + results + calibration data (gitignored) |
+| `seed/history.db.gz` | Compressed DB snapshot restored by the installers on a fresh clone; `seed/db_snapshot.json` records its date and counts |
+| `scripts/snapshot_db.py` | Refresh the DB snapshot (refuses an empty DB) or `--restore [--force]` it over a clobbered checkout |
 | `data/pending_results.json` | Matches still needing result updates |
 | `data/links.txt` | Forebet URLs to predict |
 | `predictions/` | HTML reports (numbered) |
@@ -794,9 +796,9 @@ Cron (scheduled by pr)     → Runs auto_retrain() after 18h
 
 ## Replicate to a New Machine (Linux / macOS / Windows)
 
-The full system ships in git — DB, calibration params and trained ML models —
-plus a snapshot of regenerated state in `seed/data/`. To stand up an identical
-copy:
+The full system ships in git — a compressed DB snapshot, calibration params
+and trained ML models — plus a snapshot of regenerated state in `seed/data/`.
+To stand up an identical copy:
 
 ```bash
 git clone <repo-url> predictor
@@ -809,14 +811,24 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 The installer:
 1. Creates `.venv` and installs `requirements.txt` (includes xgboost, lightgbm, curl_cffi)
 2. Restores `data/{pending_results,leagues_db,predictions}.json` from `seed/data/`
-3. Verifies ML models load from git (only retrains if broken/missing)
-4. Installs the `pr` command — `~/.local/bin/pr` symlink on Linux/macOS,
+3. Restores `history.db` from the compressed snapshot `seed/history.db.gz` when
+   it is missing or empty. `history.db` is gitignored, so a fresh clone has
+   none; the installer never overwrites a DB that already holds matches
+4. Verifies ML models load from git (only retrains if broken/missing)
+5. Installs the `pr` command — `~/.local/bin/pr` symlink on Linux/macOS,
    `pr.cmd` + `pr.ps1` shims in `%USERPROFILE%\.local\bin` on Windows
 
 **Keep snapshots fresh after big state changes:**
 ```bash
+.venv/bin/python scripts/snapshot_db.py      # refresh seed/history.db.gz (refuses an empty DB)
 cp data/pending_results.json data/leagues_db.json data/predictions.json seed/data/
-git add seed/data/ history.db ml_models/ && git commit
+git add seed/ ml_models/ && git commit
+```
+`seed/db_snapshot.json` records the snapshot's date, match count and calibration
+rows, so staleness is visible without decompressing it. To recover a checkout
+whose DB was clobbered:
+```bash
+.venv/bin/python scripts/snapshot_db.py --restore --force   # stop running processes first
 ```
 
 ## Auto-Retrain (systemd timer)

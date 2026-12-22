@@ -1,0 +1,11 @@
+{
+  "generated_at": "2026-12-22T08:13:30",
+  "matches": 31779,
+  "calibration_log": 56818,
+  "snapshot": "seed/history.db.gz",
+  "snapshot_bytes": 15115311,
+  "restored_by": [
+    "scripts/install.sh",
+    "scripts/install.ps1"
+  ]
+}
