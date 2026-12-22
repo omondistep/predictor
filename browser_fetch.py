@@ -10,8 +10,9 @@ via undetected-chromedriver (stealth-patched chromedriver launched headed).
 A persistent profile is reused so once Chrome has solved the challenge it stays
 trusted across runs.
 
-Only available on machines with a display (DISPLAY set on Linux); otherwise it
-reports unavailability and callers keep using the fast client.
+Only available on machines with a display (DISPLAY or WAYLAND_DISPLAY on
+Linux); otherwise it reports unavailability and callers keep using the fast
+client.
 """
 
 import os
@@ -36,15 +37,37 @@ _PROFILE_DIR = os.path.join(
 _driver = None
 
 
+def _display_backend() -> str:
+    """The display server a headed Chrome should target: x11, wayland or ''.
+
+    A Wayland session often has no XWayland, so ``DISPLAY`` is unset while
+    Chrome runs natively. Treating that as "no display" disabled the browser
+    fallback exactly when Cloudflare had to be solved, so a fresh clone on a
+    Wayland-only machine was blocked while the same checkout under X11 worked.
+    """
+    if not sys.platform.startswith("linux"):
+        return ""
+    if os.environ.get("DISPLAY"):
+        return "x11"
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return "wayland"
+    return ""
+
+
+def _has_display() -> bool:
+    """True when a headed Chrome can attach to the session's display."""
+    if not sys.platform.startswith("linux"):
+        return True
+    return bool(_display_backend())
+
+
 def is_available() -> bool:
     """True when we can realistically drive a real headed Chrome."""
     if os.environ.get("FOREBET_BROWSER_FALLBACK") == "0":
         return False
     if not _find_chrome_binary():
         return False
-    if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
-        return False
-    return True
+    return _has_display()
 
 
 def _find_chrome_binary() -> str:
@@ -221,7 +244,11 @@ def _launch():
     opts = uc.ChromeOptions()
     opts.add_argument("--no-first-run")
     opts.add_argument("--no-default-browser-check")
-    opts.add_argument("--ozone-platform=x11")
+    # Target the session's real display server. Forcing x11 on a Wayland-only
+    # session stops Chrome from starting at all.
+    backend = _display_backend()
+    if backend:
+        opts.add_argument(f"--ozone-platform={backend}")
     opts.add_argument("--disable-gpu")
     opts.add_argument("--disable-dev-shm-usage")
     opts.add_argument("--start-maximized")

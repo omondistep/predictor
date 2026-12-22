@@ -2776,6 +2776,48 @@ class TestCloudflareDetection(unittest.TestCase):
         self.assertTrue(res.ok, "a 200 real page must be reported ok")
 
 
+class TestBrowserDisplayDetection(unittest.TestCase):
+    """A Wayland-only session still counts as having a display.
+
+    ``is_available`` required ``DISPLAY``, so on a Wayland machine without
+    XWayland the real-browser Cloudflare fallback was disabled and a fresh
+    clone could not fetch results. Chrome runs natively on Wayland.
+    """
+
+    def _with_env(self, **env):
+        import browser_fetch
+        saved = {k: os.environ.pop(k, None)
+                 for k in ("DISPLAY", "WAYLAND_DISPLAY")}
+        try:
+            os.environ.update({k: v for k, v in env.items() if v is not None})
+            return browser_fetch._display_backend(), browser_fetch._has_display()
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux display rule")
+    def test_wayland_only_session_is_usable(self):
+        backend, available = self._with_env(WAYLAND_DISPLAY="wayland-1")
+        self.assertEqual(backend, "wayland")
+        self.assertTrue(available)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux display rule")
+    def test_x11_display_prefers_x11(self):
+        backend, available = self._with_env(DISPLAY=":0",
+                                            WAYLAND_DISPLAY="wayland-1")
+        self.assertEqual(backend, "x11")
+        self.assertTrue(available)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux display rule")
+    def test_no_display_is_unavailable(self):
+        backend, available = self._with_env()
+        self.assertEqual(backend, "")
+        self.assertFalse(available)
+
+
 class TestLeagueWeighting(unittest.TestCase):
     """Per-league sample weighting for ML retraining.
 
