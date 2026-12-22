@@ -71,6 +71,25 @@ Roman numeral in their official name (e.g. Willem II) are allow-listed in
 `_SENIOR_CLUB_ALLOW` so they are not wrongly flagged; genuine reserve sides
 (Juventus II, KRC Genk II, Zenit-2) still get blocked.
 
+## Post-Match Calibration Agents (opencode)
+
+A four-agent feedback loop lives in `.opencode/agents/` and turns finished
+matches into calibration evidence. It is deliberately layered: independent
+analysis, then synthesis, then an out-of-sample check, and only then (opt-in)
+application.
+
+| Agent | Mode | Job |
+|-------|------|-----|
+| `postmortem` | primary | Orchestrates the loop: selects resolved matches, fans out one analyst per game, hands findings to the synthesizer, sends proposals to the verifier, applies only APPROVED items with `--apply`, writes the batch report |
+| `match-analyst` | subagent | ONE finished fixture per run: reconstructs the pick, scores it with `audit_reliability.resolve_selection`, compares Poisson/ML/Forebet, checks `odds_guard` and red flags, writes `data/postmatch/findings/match_<id>.json` |
+| `calibration-synth` | subagent | Aggregates all findings by market/selection/confidence/league, respects the 25-30 floor and base-rate-relative rules, writes ranked proposals to `data/postmatch/proposals/batch_<id>.{json,md}` |
+| `calibration-verifier` | subagent | Re-derives each proposal's evidence, retests it on a chronological holdout with a McNemar/SE noise check, writes APPROVE / REJECT / NEEDS-MORE-DATA to `data/postmatch/verdicts/batch_<id>.json` |
+
+Run it with `/postmortem [--limit N] [--league ...] [--redo] [--no-results] [--apply]`.
+Without `--apply` nothing is changed: you get findings, proposals and verdicts.
+Generated artifacts stay under `data/postmatch/` (gitignored); the verifier is
+the only thing standing between a plausible story and a model change.
+
 ## Report Files: `predictions/picks_<timestamp>.html` + card view + bettor card + slip
 
 A prediction run writes **four** HTML files:
@@ -468,6 +487,26 @@ Per market the model is mostly *over*confident where it matters (1X2 High
 confidence relabeling was evaluated and rejected — the RELIABLE ledger already
 measures each (market, selection, confidence) bucket against its own base rate.
 
+## League sample weighting during retraining
+
+`ml_model.train()` now requests league labels from `load_training_data()`
+(new `with_league_labels=True` return value) and scales every training row's
+sample weight by its league's measured factor, from the new `league_weighting`
+module:
+
+- each row's league is extracted by `row_league_label()` (DB rows carry
+  `league`; game records may carry `league` / `competition` / `league_name`);
+- the factor comes from `league_stats.reliability_factor`: reliable / at_base
+  leagues get 1.0, weak / unknown leagues get 0.7 (unknown is not proven);
+- unlabelled rows keep their weight.
+
+The adjusted weights still flow into every learner via the existing
+`sample_weights` plumbing (`MLPredictor.train` passes them to the
+RandomForest / GradientBoosting / XGBoost / LightGBM fits), and `train()`
+prints the per-league allocation (`league_weight_report` /
+`print_league_weight_report`). `python league_weighting.py --report` prints
+the same table for the current training set.
+
 ## Over 2.5 model (Dec 2026)
 
 Over 2.5 is the primary O/U head (four-model ensemble, isotonic-calibrated
@@ -746,6 +785,7 @@ Cron (scheduled by pr)     → Runs auto_retrain() after 18h
 | `data/reliability.json` | The reliability ledger: measured hit rate + base rate per (selection, confidence), calibration curve, odds-integrity counts |
 | `scripts/audit_reliability.py` | Rebuilds the ledger (stamp odds → measure → gate → write JSON) |
 | `league_stats.py` | Exact competition + market reliability; base-relative grades used by `predict.py`, `pipeline.py` and `scripts/bettor.py` |
+| `league_weighting.py` | Per-league sample weighting for ML retraining (factor from each league's measured grade) |
 | `scripts/audit_league_reliability.py` | Per-warning diagnosis: pooled cause, exact stats and correction → `reports/unreliable_league_audit.md` |
 | `scripts/analyze_selections.py` | Parse/settle a pasted `pr` selection list by stored market, with reserve gate and history validation |
 | `scripts/validate_gate.py` | Walk-forward validation of the gate (fit on the past, score on unseen matches) |

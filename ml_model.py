@@ -37,6 +37,10 @@ from sklearn.calibration import CalibratedClassifierCV
 import xgboost as xgb
 import lightgbm as lgb
 
+from league_weighting import (  # noqa: E402
+    apply_league_weights, print_league_weight_report, row_league_label,
+)
+
 warnings.filterwarnings("ignore")
 
 _PARALLEL_MISUSE = "`sklearn.utils.parallel.delayed` should be used with"
@@ -2459,17 +2463,20 @@ def ensemble_predict(
 # Training pipeline
 # ---------------------------------------------------------------------------
 
-def load_training_data(with_weights: bool = False) -> Tuple:
+def load_training_data(with_weights: bool = False,
+                       with_league_labels: bool = False) -> Tuple:
     """Load training data from game dataset + history.db.
 
-    Returns (X, y_1x2, y_ou, y_btts, y_ou15, y_ou35, sample_weights, dates).
-    When with_weights=False, sample_weights is None. dates is a list of
-    datetime objects for chronological splitting. DB records get higher base
-    weight since they have richer features.
+    Returns (X, y_1x2, y_ou, y_btts, y_ou15, y_ou35, sample_weights, dates)
+    — plus the per-row league labels as a 9th element when with_league_labels
+    is True. When with_weights=False, sample_weights is None. dates is a list
+    of datetime objects for chronological splitting. DB records get higher
+    base weight since they have richer features.
     """
     X_list, y1_list, y2_list, date_list = [], [], [], []
     yb_list, y15_list, y35_list = [], [], []
     weight_list = []
+    labels_list = []
     cutoff = datetime.now() - timedelta(days=365)
 
     # 1. Game dataset (primary - large but sparse features)
@@ -2507,6 +2514,7 @@ def load_training_data(with_weights: bool = False) -> Tuple:
                 if with_weights:
                     w = _time_decay_weight(match_date_str, cutoff)
                     weight_list.append(w)
+                labels_list.append(row_league_label(r))
             except Exception:
                 continue
     else:
@@ -2587,6 +2595,7 @@ def load_training_data(with_weights: bool = False) -> Tuple:
                 if with_weights:
                     w = _time_decay_weight(match_date_str, cutoff) * 2.5
                     weight_list.append(w)
+                labels_list.append(row_league_label(r))
             except Exception:
                 continue
 
@@ -2601,8 +2610,14 @@ def load_training_data(with_weights: bool = False) -> Tuple:
     sw = None
     if with_weights and weight_list:
         sw = np.array(weight_list, dtype=np.float32)
+        # League-performance adjustment: each row's weight is scaled by
+        # its league's measured factor (see league_weighting).
+        if labels_list:
+            sw = apply_league_weights(sw, labels_list)
         sw = sw / sw.mean()  # Normalize so mean weight = 1.0
 
+    if with_league_labels:
+        return X, y1, y2, yb, y15, y35, sw, date_list, labels_list
     return X, y1, y2, yb, y15, y35, sw, date_list
 
 
@@ -2740,8 +2755,8 @@ def train(force: bool = True):
     calibration was measured to raise O/U log-loss out-of-sample, and the raw
     ensemble is already close to the realised Over rate.
     """
-    result = load_training_data(with_weights=True)
-    X, y1, y2, yb, y15, y35, sw, dates = result
+    result = load_training_data(with_weights=True, with_league_labels=True)
+    X, y1, y2, yb, y15, y35, sw, dates, labels = result
 
     if len(X) < 100:
         print("Not enough training data. Skipping ML training.")
@@ -2768,6 +2783,10 @@ def train(force: bool = True):
           f"O/U in-sample acc={ml.accuracy_ou:.3f}, CV acc={getattr(ml, 'cv_accuracy_ou', 0):.3f}")
     if ml.calibration_method:
         print(f"  Probability calibration: {ml.calibration_method}")
+    # Per-league sample weighting report: each league's rows carry its
+    # measured performance factor (see league_weighting).
+    if sw is not None:
+        print_league_weight_report(labels, sw)
     return ml
 
 

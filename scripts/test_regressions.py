@@ -2776,5 +2776,53 @@ class TestCloudflareDetection(unittest.TestCase):
         self.assertTrue(res.ok, "a 200 real page must be reported ok")
 
 
+class TestLeagueWeighting(unittest.TestCase):
+    """Per-league sample weighting for ML retraining.
+
+    Each row's weight is scaled by its league's measured factor
+    (reliable/at_base -> 1.0, weak/unknown -> 0.7).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import league_weighting as lw
+        lw._perf_cache.clear()
+        lw._perf_cache["strong league"] = (1.0, "at_base")
+        lw._perf_cache["weak league"] = (0.7, "weak")
+
+    def test_row_league_label(self):
+        from league_weighting import row_league_label
+        self.assertEqual(row_league_label({"league": "L1"}), "L1")
+        self.assertEqual(row_league_label({"competition": "L2"}), "L2")
+        self.assertIsNone(row_league_label({"home_team": "x"}))
+        self.assertIsNone(row_league_label("not a dict"))
+
+    def test_factors_follow_the_damping_rule(self):
+        from league_weighting import league_factor
+        self.assertEqual(league_factor("strong league"), 1.0)
+        self.assertEqual(league_factor("weak league"), 0.7)
+        self.assertEqual(league_factor(None), 1.0)
+
+    def test_apply_league_weights_scales_each_rows_weight(self):
+        import league_weighting as lw
+        w = [1.0, 2.0, 3.0]
+        labels = ["strong league", "weak league", None]
+        out = lw.apply_league_weights(w, labels)
+        self.assertAlmostEqual(out[0], 1.0)
+        self.assertAlmostEqual(out[1], 2.0 * 0.7)
+        self.assertAlmostEqual(out[2], 3.0)
+
+    def test_league_weight_report(self):
+        import league_weighting as lw
+        labels = ["strong league", "weak league", None]
+        weights = [1.0, 1.4, 3.0]
+        rep = lw.league_weight_report(labels, weights)
+        self.assertEqual(rep["strong league"]["n"], 1)
+        self.assertEqual(rep["strong league"]["factor"], 1.0)
+        self.assertAlmostEqual(rep["weak league"]["base_weight"], 2.0)
+        self.assertAlmostEqual(rep["weak league"]["adjusted_weight"], 1.4)
+        self.assertEqual(rep[None]["grade"], "none")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
