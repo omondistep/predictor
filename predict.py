@@ -8835,6 +8835,15 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
             "our_score_lean": pred["score_lean"],
             "our_stake": pred.get("_kelly_stake", 0.0),
             "our_market": pred.get("market", ""),
+            # The picked candidate's model probability, so the calibration_log
+            # row written when the result arrives carries model_prob instead
+            # of NULL (which made per-pick EV and calibration unauditable).
+            "our_probability": next(
+                (p.get("model_prob") for p in pred.get("all_picks", [])
+                 if p.get("market") == pred.get("market")
+                 and p.get("pick") == pred["pick"]),
+                None,
+            ),
             # Tag the backend so `pr` and `pr2` runs can be told apart in history.db.
             # predict2.py stored "+pipeline" on every row, so keeping the marker
             # preserves continuity with those 2,183 rows.

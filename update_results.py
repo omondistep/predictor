@@ -237,11 +237,57 @@ def update_html_with_result(html_path: Path, match_id: int, home_goals: int, awa
     return False
 
 
+def _reconcile_with_db(entries: list, days: int = 7) -> list:
+    """Add recently played, unresolved matches missing from the pending file.
+
+    ``data/pending_results.json`` is an additive tracker, so an entry can be
+    lost (a regenerated file, a run that never appended) even though the
+    prediction is in history.db - an entire day's slate was missing from it,
+    and ``pr results`` never looked at those fixtures. The DB is the
+    authoritative record, so recent unresolved predictions are merged in.
+    """
+    known = {e.get("forebet_url") for e in entries}
+    today = datetime.now().date()
+    cutoff = today - timedelta(days=days)
+    conn = get_db()
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT id, forebet_url, home_team, away_team, match_date FROM matches "
+        "WHERE actual_home_goals IS NULL AND our_prediction IS NOT NULL "
+        "AND forebet_url IS NOT NULL"
+    ).fetchall()
+    conn.close()
+    out = list(entries)
+    added = 0
+    for row in rows:
+        if row["forebet_url"] in known:
+            continue
+        try:
+            played = datetime.strptime(row["match_date"], "%d/%m/%Y").date()
+        except (TypeError, ValueError):
+            continue
+        if played > today or played < cutoff:
+            continue
+        out.append({
+            "match_id": row["id"],
+            "forebet_url": row["forebet_url"],
+            "home_team": row["home_team"],
+            "away_team": row["away_team"],
+            "added": "reconciled",
+        })
+        known.add(row["forebet_url"])
+        added += 1
+    if added:
+        log(f"Reconciled {added} unresolved predicted match(es) missing "
+            "from pending")
+    return out
+
+
 def main():
     """Main update function."""
     log("Checking pending results...")
 
-    pending = get_pending_results()
+    pending = _reconcile_with_db(get_pending_results())
     if not pending:
         log("No pending results to check.")
         return
@@ -286,12 +332,13 @@ def main():
         log(f"  [{i}/{len(date_keys)}] {d}: fetch finished results ...")
         results, res = _fetch_results_by_date(iso)
 
-        # A Cloudflare block on the AJAX endpoint aborts the whole run.
+        # A Cloudflare block on the AJAX endpoint is not fatal: the per-page
+        # pass below can still fetch each match through the browser fallback.
         if results is None:
             if _looks_cloudflare_blocked(res):
-                log("  Cloudflare rate-limited (blocked) — stopping results "
-                    "update; run again later")
-                return
+                log("  Cloudflare rate-limited on the batch endpoint - "
+                    "continuing with the per-page fallback")
+                break
             log(f"  [scraper] no data for {iso} — falling back per-page")
             continue
 

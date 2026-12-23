@@ -655,6 +655,86 @@ class TestMarketAwareScoring(unittest.TestCase):
             os.unlink(path)
 
 
+class TestCalibrationLogPlumbing(unittest.TestCase):
+    """A result-time calibration row must carry its own price and model prob.
+
+    ``update_result`` attached the stored Over/Under 2.5 prices to any O/U
+    pick (an Over 1.5 row logged the Over 2.5 odds) and never wrote
+    model_prob, so most calibration rows had no probability to audit.
+    """
+
+    def setUp(self):
+        import database
+        self.db = database
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig = database.DB_PATH
+        database.DB_PATH = Path(self._tmp.name) / "history.db"
+        database.init_db()
+
+    def tearDown(self):
+        self.db.DB_PATH = self._orig
+        self._tmp.cleanup()
+
+    def _match(self, **kw):
+        fields = {
+            "forebet_url": "https://x.test/match-1",
+            "home_team": "Alpha", "away_team": "Beta",
+            "league": "Testland League", "match_date": "22/12/2026",
+            "match_time": "12:00", "our_prediction": "Home win",
+            "our_confidence": "Medium", "our_market": "1X2",
+            "our_probability": 0.62, "method_used": "test",
+        }
+        fields.update(kw)
+        conn = self.db.get_db()
+        cur = conn.execute(
+            "INSERT INTO matches (%s) VALUES (%s)" % (
+                ", ".join(fields), ", ".join("?" for _ in fields)),
+            tuple(fields.values()))
+        conn.commit()
+        mid = cur.lastrowid
+        conn.close()
+        return mid
+
+    def _calibration_row(self, match_id):
+        conn = self.db.get_db()
+        row = conn.execute(
+            "SELECT market, our_prediction, odds, model_prob FROM "
+            "calibration_log WHERE match_id = ?", (match_id,)).fetchone()
+        conn.close()
+        return row
+
+    def _update(self, mid, hg, ag):
+        from unittest import mock
+        with mock.patch.object(self.db, "_update_league_stats"), \
+             mock.patch.object(self.db, "_update_component_accuracy"):
+            self.db.update_result(mid, hg, ag)
+
+    def test_non_25_ou_pick_has_no_borrowed_price(self):
+        mid = self._match(our_market="O/U", our_prediction="Over 1.5",
+                          odds_over25=2.10, odds_under25=1.75,
+                          our_probability=0.81)
+        self._update(mid, 2, 1)
+        row = self._calibration_row(mid)
+        self.assertIsNone(row["odds"],
+                          "the 2.5-line price must not price an Over 1.5 pick")
+        self.assertAlmostEqual(row["model_prob"], 0.81)
+
+    def test_25_ou_pick_keeps_its_own_price(self):
+        mid = self._match(our_market="O/U", our_prediction="Over 2.5",
+                          odds_over25=2.10, odds_under25=1.75)
+        self._update(mid, 2, 1)
+        self.assertAlmostEqual(self._calibration_row(mid)["odds"], 2.10)
+
+    def test_primary_model_prob_is_logged(self):
+        mid = self._match(our_market="1X2", our_prediction="Home win",
+                          odds_home=1.80, odds_draw=3.4, odds_away=4.2,
+                          our_probability=0.58)
+        self._update(mid, 3, 0)
+        row = self._calibration_row(mid)
+        self.assertAlmostEqual(row["odds"], 1.80)
+        self.assertAlmostEqual(row["model_prob"], 0.58)
+
+
 class TestOddsStamping(unittest.TestCase):
     """``--no-stamp`` must still report odds integrity.
 
@@ -951,7 +1031,9 @@ class TestReserveFilter(unittest.TestCase):
                      "Atlético Madrid B", "Barcelona U19", "FC B",
                      "Real Madrid IV", "Villarreal B",
                      "Boca Juniors Res.",  # Argentine "Res." abbreviation
-                     "River Plate Res.", "Colón Res."):
+                     "River Plate Res.", "Colón Res.",
+                     # Pluralised youth markers, missed by the \b-anchored U2x
+                     "Arsenal U23s", "West Ham Utd U23s", "Barcelona U19s"):
             self.assertTrue(is_reserve_side(team), f"{team} not flagged")
 
     def test_senior_clubs_are_not_false_positives(self):
@@ -963,7 +1045,10 @@ class TestReserveFilter(unittest.TestCase):
                      "NK Ivancica Iv.",  # "Iv." = Ivan, Croatian abbreviation
                      "Tekstilshchik Iv.",
                      "AC Milan", "Inter", "Deportivo Alavés", "KuPS",
-                     "Algeciras", "Rayo Majadahonda"):
+                     "Algeciras", "Rayo Majadahonda",
+                     # Senior clubs whose names end in "Youths": the word
+                     # boundary keeps the plural out of the reserve pattern.
+                     "Wexford Youths", "Migori Youth"):
             self.assertFalse(is_reserve_side(team), f"{team} wrongly flagged")
 
     def test_eastern_european_second_teams_are_detected(self):
@@ -2901,6 +2986,147 @@ class TestLegacyDistutilsShim(unittest.TestCase):
             for name in ("distutils", "distutils.version"):
                 sys.modules.pop(name, None)
             sys.modules.update(saved)
+
+
+class TestBrowserPageText(unittest.TestCase):
+    """JSON documents are readable through Chrome despite empty page_source.
+
+    Forebet's getrs.php AJAX returns JSON; Chrome's ``page_source`` for it is
+    empty, so the browser fallback was discarded as blocked even though the
+    request had passed Cloudflare.
+    """
+
+    def test_inner_text_is_used_when_page_source_is_empty(self):
+        import browser_fetch
+
+        class _Driver:
+            page_source = ""
+
+            def execute_script(self, script):
+                self.script = script
+                return '{"matches": [1, 2]}'
+
+        self.assertEqual(browser_fetch._page_text(_Driver()),
+                         '{"matches": [1, 2]}')
+
+    def test_chrome_viewer_wrapper_is_unwrapped(self):
+        """JSON shown in Chrome's viewer shell must come back as raw JSON."""
+        import json
+        import browser_fetch
+
+        payload = '[[{"id": "2566767", "Host_SC": "2", "Guest_SC": "1"}]]'
+
+        class _Driver:
+            page_source = ("<html><head></head><body>" + payload +
+                           "</body></html>")
+
+            def execute_script(self, script):
+                return payload
+
+        self.assertEqual(browser_fetch._page_text(_Driver()), payload)
+        self.assertEqual(json.loads(browser_fetch._page_text(_Driver())),
+                         json.loads(payload))
+
+    def test_html_page_source_wins(self):
+        import browser_fetch
+
+        class _Driver:
+            page_source = "<html><h1>real</h1></html>"
+
+            def execute_script(self, script):
+                raise AssertionError("must not need JS for an HTML document")
+
+        self.assertEqual(browser_fetch._page_text(_Driver()),
+                         "<html><h1>real</h1></html>")
+
+
+class TestBrowserFallbackAfterCookieRefresh(unittest.TestCase):
+    """A blocked URL still gets one direct Chrome attempt.
+
+    Once ``refresh_cf_cookies`` had run, the retry loop only repeated curl
+    attempts, so a URL Chrome could fetch was reported blocked.
+    """
+
+    def test_browser_is_tried_when_clearance_does_not_unblock_curl(self):
+        import webfetch
+        from unittest import mock
+
+        class _Resp:
+            status_code = 200
+            text = "<html><title>Just a moment...</title></html>"
+
+        class _Session:
+            headers = {}
+
+            def get(self, url, timeout=None):
+                return _Resp()
+
+        calls = {"browser": 0}
+
+        def _browser(url, timeout):
+            calls["browser"] += 1
+            return webfetch.FetchResult(
+                status_code=200, text="<html><h1>real</h1></html>", ok=True)
+
+        saved_until = webfetch._blocked_until
+        saved_urls = set(webfetch._blocked_urls)
+        try:
+            webfetch._blocked_until = 0.0
+            webfetch._blocked_urls.clear()
+            with mock.patch.object(webfetch, "create_session",
+                                   lambda imp=None: _Session()), \
+                 mock.patch.object(webfetch, "refresh_cf_cookies",
+                                   lambda timeout=60: True), \
+                 mock.patch.object(webfetch, "_browser_fallback", _browser), \
+                 mock.patch.object(webfetch, "_sleep_backoff", lambda a: None):
+                res = webfetch.fetch_with_retry("https://x.test/m",
+                                                max_attempts=3)
+        finally:
+            webfetch._blocked_until = saved_until
+            webfetch._blocked_urls.clear()
+            webfetch._blocked_urls.update(saved_urls)
+        self.assertTrue(res.ok)
+        self.assertEqual(calls["browser"], 1)
+
+
+class TestPendingReconciliation(unittest.TestCase):
+    """Recent unresolved predictions missing from pending are still checked.
+
+    The pending-results file is lossy; a whole day's slate was absent from it
+    and ``pr results`` ignored those fixtures entirely.
+    """
+
+    def test_missing_pending_entries_are_recovered_from_the_db(self):
+        import sqlite3
+        import update_results
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE matches (id INTEGER PRIMARY KEY, forebet_url TEXT,"
+            " home_team TEXT, away_team TEXT, match_date TEXT,"
+            " actual_home_goals INTEGER, our_prediction TEXT)")
+        conn.executemany(
+            "INSERT INTO matches VALUES (?,?,?,?,?,?,?)",
+            [
+                (1, "u/old-100", "A", "B", "22/12/2026", None, "Home win"),
+                (2, "u/stale-101", "C", "D", "22/12/2026", None, "Away win"),
+                (3, "u/future-102", "E", "F", "30/12/9999", None, "Draw"),
+                (4, "u/resolved-103", "G", "H", "22/12/2026", 2, "Home win"),
+                (5, "u/nopred-104", "I", "J", "22/12/2026", None, None),
+                (6, "u/ancient-105", "K", "L", "01/01/2020", None, "Home win"),
+            ])
+        orig = update_results.get_db
+        update_results.get_db = lambda: conn
+        try:
+            out = update_results._reconcile_with_db(
+                [{"match_id": 2, "forebet_url": "u/stale-101"}])
+        finally:
+            update_results.get_db = orig
+        urls = [e["forebet_url"] for e in out]
+        self.assertIn("u/old-100", urls)
+        self.assertEqual(len(urls), 2,
+                         "resolved, future, unpredicted and ancient rows stay out")
 
 
 class TestLeagueWeighting(unittest.TestCase):

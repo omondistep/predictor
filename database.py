@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS matches (
     our_score_lean TEXT,
     our_stake REAL DEFAULT 0,
     our_market TEXT,
+    our_probability REAL,
 
     -- Which model method was used
     method_used TEXT,
@@ -345,6 +346,7 @@ def init_db():
 _MIGRATIONS = [
     ("matches", "our_stake", "REAL DEFAULT 0"),
     ("matches", "our_market", "TEXT"),
+    ("matches", "our_probability", "REAL"),
     ("matches", "method_used", "TEXT"),
     ("matches", "poisson_prob_home", "REAL"),
     ("matches", "poisson_prob_draw", "REAL"),
@@ -504,7 +506,8 @@ def save_prediction(data: dict) -> int:
     """Save a prediction to the database. Returns match ID."""
     conn = get_db()
     defaults = {
-        "our_stake": 0, "our_market": None, "method_used": None,
+        "our_stake": 0, "our_market": None, "our_probability": None,
+        "method_used": None,
         "poisson_prob_home": None, "poisson_prob_draw": None, "poisson_prob_away": None,
         "ml_prob_home": None, "ml_prob_draw": None, "ml_prob_away": None,
         "ml_prob_over": None, "ml_prob_under": None,
@@ -559,7 +562,7 @@ def save_prediction(data: dict) -> int:
             forebet_pred, forebet_home_pct, forebet_draw_pct, forebet_away_pct,
             forebet_over25_pct, forebet_btts_yes_pct,
             our_prediction, our_confidence, our_score_lean,
-            our_stake, our_market, method_used,
+            our_stake, our_market, our_probability, method_used,
             poisson_prob_home, poisson_prob_draw, poisson_prob_away,
             ml_prob_home, ml_prob_draw, ml_prob_away,
             ml_prob_over, ml_prob_under, ml_side, ml_margin,
@@ -603,7 +606,7 @@ def save_prediction(data: dict) -> int:
             :forebet_pred, :forebet_home_pct, :forebet_draw_pct, :forebet_away_pct,
             :forebet_over25_pct, :forebet_btts_yes_pct,
             :our_prediction, :our_confidence, :our_score_lean,
-            :our_stake, :our_market, :method_used,
+            :our_stake, :our_market, :our_probability, :method_used,
             :poisson_prob_home, :poisson_prob_draw, :poisson_prob_away,
             :ml_prob_home, :ml_prob_draw, :ml_prob_away,
             :ml_prob_over, :ml_prob_under, :ml_side, :ml_margin,
@@ -798,6 +801,28 @@ def _prediction_correct(pred: str, home_goals: int, away_goals: int) -> bool:
     return False
 
 
+def _pick_odds(match, market: str, pick: str):
+    """Stored price for this pick, or None when that market has no price.
+
+    Only the 2.5 goal line's O/U prices are stored (odds_over25/under25), so
+    an Over 1.5 or Under 3.5 pick must not inherit them: quoting the 2.5 price
+    for another line logs a price from a different market, and any EV computed
+    from it is fiction.
+    """
+    if market == "1X2":
+        return {"Home win": match["odds_home"], "Draw": match["odds_draw"],
+                "Away win": match["odds_away"]}.get(pick)
+    if market == "O/U":
+        if (pick or "").split()[-1:] != ["2.5"]:
+            return None
+        return match["odds_over25"] if "Over" in pick else match["odds_under25"]
+    if market == "BTTS":
+        return match["odds_btts_yes"] if pick == "Yes" else match["odds_btts_no"]
+    if market == "DNB":
+        return match["odds_home"] if "Home" in pick else match["odds_away"]
+    return None
+
+
 def update_result(match_id: int, home_goals: int, away_goals: int,
                   ht_home_goals=None, ht_away_goals=None):
     """Record actual result for a match.
@@ -827,7 +852,8 @@ def update_result(match_id: int, home_goals: int, away_goals: int,
     # Log calibration
     match = conn.execute("""
         SELECT our_prediction, our_confidence, forebet_pred, league,
-               our_stake, our_market, method_used, odds_home, odds_draw, odds_away,
+               our_stake, our_market, our_probability, method_used,
+               odds_home, odds_draw, odds_away,
                odds_over25, odds_under25, odds_btts_yes, odds_btts_no
         FROM matches WHERE id = ?
     """, (match_id,)).fetchone()
@@ -856,31 +882,20 @@ def update_result(match_id: int, home_goals: int, away_goals: int,
                 our_correct = 1 if _prediction_correct(match["our_prediction"], home_goals, away_goals) else 0
             fb_correct = 1 if match["forebet_pred"] and _prediction_correct(match["forebet_pred"], home_goals, away_goals) else 0
 
-            odds = None
-            if market == "1X2":
-                odds = {"Home win": match["odds_home"], "Draw": match["odds_draw"], "Away win": match["odds_away"]}.get(pick)
-            elif market == "O/U":
-                if "Over" in pick:
-                    odds = match["odds_over25"]
-                else:
-                    odds = match["odds_under25"]
-            elif market == "BTTS":
-                odds = match["odds_btts_yes"] if pick == "Yes" else match["odds_btts_no"]
-            elif market == "DNB":
-                odds = match["odds_home"] if "Home" in pick else match["odds_away"]
+            odds = _pick_odds(match, market, pick)
 
         if our_correct is not None:
             conn.execute("""
                 INSERT INTO calibration_log
                     (league, match_id, our_prediction, actual_result,
                      correct, confidence, forebet_pred, forebet_correct,
-                     method_used, market, stake, odds)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     method_used, market, stake, odds, model_prob)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 match["league"], match_id, match["our_prediction"], result,
                 our_correct, match["our_confidence"], match["forebet_pred"], fb_correct,
                 match["method_used"], match["our_market"],
-                match["our_stake"], odds
+                match["our_stake"], odds, match["our_probability"]
             ))
             # Update league stats
             _update_league_stats(conn, match["league"])

@@ -65,6 +65,25 @@ learn-daemon()  { "$PREDICTOR_PY" "$PREDICTOR_DIR/scripts/auto_learn.py" --daemo
 book()        { "$PREDICTOR_PY" "$PREDICTOR_DIR/scripts/bettor.py" card "$@"; }
 bettor-audit(){ "$PREDICTOR_PY" "$PREDICTOR_DIR/scripts/bettor.py" audit "$@"; }
 
+# ── Post-match calibration loop ────────────────────────────────────────────
+# pm [args]  — run the postmortem agent loop in this repo: one independent
+#              analyst per finished match, then synthesis, then out-of-sample
+#              verification. Args are the postmortem ones (--limit N,
+#              --league "Spain La Liga", --redo, --no-results, --apply).
+#              Needs the `opencode` CLI on PATH.
+pm() {
+    if ! command -v opencode &>/dev/null; then
+        echo "pm: opencode CLI not found on PATH" >&2
+        return 1
+    fi
+    local args="$*"
+    [ -n "$args" ] || args="run the postmortem loop with default settings"
+    # --auto keeps a scripted run from hanging on permission prompts; the
+    # postmortem agents are instructed never to edit model files or commit.
+    ( cd "$PREDICTOR_DIR" && opencode run --agent postmortem --auto "$args" )
+}
+postmortem() { pm "$@"; }
+
 # ── Retention cleanup (generated files older than 36h) ─────────────────────
 # pr-clean              — dry run: show what would be deleted
 # pr-clean --apply      — delete now

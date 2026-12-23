@@ -314,20 +314,23 @@ def fetch_with_retry(url, timeout=25, max_attempts=5, session=None):
         last = FetchResult(status_code=code, text=body, ok=False)
         if attempt == 0:
             _note_blocked_url(url)
-            if not browser_tried and not _in_global_backoff():
-                browser_tried = True
-                # Prefer baking cf_clearance via a real browser once, then
-                # reusing it in curl for this URL and everything after (much
-                # cheaper than per-request browser navigation).
-                if refresh_cf_cookies():
-                    cookie_refreshed = True
-                    if session is not None:
-                        _attach_cookies(session)
-                    continue  # retry immediately with the fresh cookies
-                # No display/browser: fall back to direct browser fetch.
-                b = _browser_fallback(url, timeout)
-                if b is not None:
-                    return b
+            # Prefer baking cf_clearance via a real browser once, then
+            # reusing it in curl for this URL and everything after (much
+            # cheaper than per-request browser navigation).
+            if not cookie_refreshed and refresh_cf_cookies():
+                cookie_refreshed = True
+                if session is not None:
+                    _attach_cookies(session)
+                continue  # retry immediately with the fresh cookies
+        if not browser_tried:
+            # Clearance did not help (or there is no browser for cookies):
+            # try this URL directly through Chrome once. Skipping this once a
+            # cookie refresh had happened left blocked URLs stuck on curl
+            # even though Chrome could fetch them.
+            browser_tried = True
+            b = _browser_fallback(url, timeout)
+            if b is not None and b.ok:
+                return b
         if attempt < max_attempts - 1:
             _sleep_backoff(attempt)
 

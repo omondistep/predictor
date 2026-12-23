@@ -28,7 +28,12 @@ from typing import Optional, Tuple
 # IV do occur, and are still caught, but only by the stricter end-of-name token
 # check in _RESERVE_TOKEN_RE below.
 _RESERVE_RE = re.compile(
-    r"\b(?:II|III|B|Castilla|B\.\s*U\s*2[0-3]|U\s*(?:1[6-9]|2[0-3])|Res(?:erves?)?\.?)\b"
+    # The U2x youth marker is pluralised in real names ("Arsenal U23s",
+    # "West Ham Utd U23s"), and the trailing \b alone missed it because the
+    # "s" is a word character. Bare "Youth" is deliberately NOT matched: it is
+    # a suffix on genuine academy sides but also on senior clubs ("Wexford
+    # Youths", "Migori Youth"), so flagging it blindly would block real teams.
+    r"\b(?:II|III|B|Castilla|B\.\s*U\s*2[0-3]|U\s*(?:1[6-9]|2[0-3])s?|Res(?:erves?)?\.?)\b"
     # "Res." / "Res" is the Argentine-abbreviated form of "Reserves" (Boca
     # Juniors Res., River Plate Res.) and is only ever appended to senior
     # clubs' names. The trailing \b still binds after a swallowed period

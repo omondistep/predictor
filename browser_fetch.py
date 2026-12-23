@@ -378,13 +378,46 @@ def _is_challenge(src: str) -> bool:
     return (not src) or any(m in low for m in _CHALLENGE_MARKERS)
 
 
+# Chrome renders non-HTML documents (JSON, plain text) inside a bare viewer
+# shell: <html><head></head><body>payload</body></html>.
+_VIEWER_WRAPPER = re.compile(
+    r"^<html><head></head><body>(.*)</body></html>\s*$", re.S)
+
+
+def _page_text(driver) -> str:
+    """The document's text, without Chrome's wrapper around non-HTML docs.
+
+    Forebet's getrs.php AJAX endpoint returns JSON, which Chrome shows in a
+    bare viewer shell - sometimes with an empty ``page_source``. Callers
+    need the raw payload (``json.loads`` fails on the wrapper), and
+    ``document.body.innerText`` has exactly that.
+    """
+    src = driver.page_source or ""
+    m = _VIEWER_WRAPPER.match(src) if src else None
+    if m and "<" not in m.group(1):
+        try:
+            text = driver.execute_script(
+                "return document.body ? document.body.innerText : ''")
+            if text:
+                return text
+        except Exception:
+            pass
+    if src:
+        return src
+    try:
+        return driver.execute_script(
+            "return document.body ? document.body.innerText : ''") or ""
+    except Exception:
+        return src
+
+
 def _wait_for_content(driver, seconds: int = 15) -> str:
     """Poll until the Cloudflare interstitial gives way to real content."""
     deadline = time.time() + seconds
-    src = driver.page_source or ""
+    src = _page_text(driver)
     while (time.time() < deadline) and _is_challenge(src):
         time.sleep(1.0)
-        src = driver.page_source or ""
+        src = _page_text(driver)
     return src
 
 
@@ -435,7 +468,7 @@ def fetch(url: str, timeout: int = 40, settle: float = 0.8) -> Result:
                     driver.get(url)
                     src = _wait_for_content(driver)
             time.sleep(settle)
-            src = driver.page_source or ""
+            src = _page_text(driver)
             if _is_challenge(src):
                 return Result(status_code=403, text=src, ok=False)
             return Result(status_code=200, text=src, ok=bool(src))
