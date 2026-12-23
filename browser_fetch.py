@@ -233,12 +233,76 @@ class Result:
         self.ok = ok
 
 
+def _ensure_loose_version():
+    """Make ``distutils.version.LooseVersion`` importable on modern Pythons.
+
+    undetected-chromedriver 3.5.x (unmaintained) imports
+    ``distutils.version.LooseVersion`` in its patcher, but distutils was
+    removed from the stdlib in Python 3.12. On 3.12+ the driver import dies
+    with ``No module named 'distutils'`` and the browser fallback can never
+    launch. A real distutils shim (e.g. from setuptools) is left untouched;
+    otherwise a minimal ``distutils.version`` is registered with just
+    ``LooseVersion``, the only symbol ucd uses.
+    """
+    try:
+        from distutils.version import LooseVersion  # noqa: F401
+        return
+    except Exception:
+        pass
+
+    import types
+
+    class LooseVersion:
+        """Dotted-version comparison, matching the old distutils semantics."""
+
+        _component_re = re.compile(r"(\d+ | [a-z]+ | \.)", re.VERBOSE)
+
+        def __init__(self, vstring=None):
+            self.vstring = vstring or ""
+            self.version = [
+                int(part) if part.isdigit() else part
+                for part in self._component_re.split(self.vstring)
+                if part and part != "."
+            ]
+
+        def _key(self):
+            # Numbers sort before strings so mixed components compare instead
+            # of raising TypeError (a 3.x LooseVersion pitfall).
+            return [
+                (0, p) if isinstance(p, int) else (1, p) for p in self.version
+            ]
+
+        def __str__(self):
+            return self.vstring
+
+        def __repr__(self):
+            return "LooseVersion('%s')" % self.vstring
+
+        def __eq__(self, other):
+            if not isinstance(other, LooseVersion):
+                other = LooseVersion(str(other))
+            return self._key() == other._key()
+
+        def __lt__(self, other):
+            if not isinstance(other, LooseVersion):
+                other = LooseVersion(str(other))
+            return self._key() < other._key()
+
+    version_mod = types.ModuleType("distutils.version")
+    version_mod.LooseVersion = LooseVersion
+    distutils_mod = types.ModuleType("distutils")
+    distutils_mod.version = version_mod
+    sys.modules.setdefault("distutils", distutils_mod)
+    sys.modules.setdefault("distutils.version", version_mod)
+
+
 def _launch():
     """Launch (once) the persistent headed Chrome session."""
     global _driver
     if _driver is not None:
         return _driver
 
+    _ensure_loose_version()
     import undetected_chromedriver as uc
 
     opts = uc.ChromeOptions()
@@ -305,6 +369,46 @@ def shutdown():
         _driver = None
 
 
+_CHALLENGE_MARKERS = ("just a moment", "verifying you are human")
+
+
+def _is_challenge(src: str) -> bool:
+    """True while the page is empty or still a Cloudflare interstitial."""
+    low = (src or "").lower()
+    return (not src) or any(m in low for m in _CHALLENGE_MARKERS)
+
+
+def _wait_for_content(driver, seconds: int = 15) -> str:
+    """Poll until the Cloudflare interstitial gives way to real content."""
+    deadline = time.time() + seconds
+    src = driver.page_source or ""
+    while (time.time() < deadline) and _is_challenge(src):
+        time.sleep(1.0)
+        src = driver.page_source or ""
+    return src
+
+
+def _warm_clearance(driver, url: str) -> None:
+    """Visit the site root so Cloudflare can issue a cf_clearance cookie.
+
+    A profile without clearance is challenged on deep links while the
+    homepage passes and sets cf_clearance; measured on Forebet, a direct
+    match fetch stayed on "Just a moment..." for the whole poll window,
+    the homepage returned 200, and the same match URL then returned 200.
+    Best-effort: any failure falls through to the normal handling.
+    """
+    if "cf_clearance" in get_cookies():
+        return
+    m = re.match(r"^(https?://[^/]+)", url or "")
+    if not m:
+        return
+    try:
+        driver.get(m.group(1) + "/")
+        _wait_for_content(driver)
+    except Exception:
+        return
+
+
 def fetch(url: str, timeout: int = 40, settle: float = 0.8) -> Result:
     """Fetch a URL through real Chrome. Returns Result or Result(ok=False).
 
@@ -322,19 +426,17 @@ def fetch(url: str, timeout: int = 40, settle: float = 0.8) -> Result:
             driver = _launch()
             driver.set_page_load_timeout(timeout)
             driver.get(url)
-            deadline = time.time() + 15
-            src = driver.page_source or ""
-            low = src.lower()
-            while (time.time() < deadline) and (
-                (not src) or "just a moment" in low or "verifying you are human" in low
-            ):
-                time.sleep(1.0)
-                src = driver.page_source or ""
-                low = src.lower()
+            src = _wait_for_content(driver)
+            if _is_challenge(src):
+                # No clearance yet: the homepage can earn it, the deep link
+                # cannot. Then retry the target once.
+                _warm_clearance(driver, url)
+                if "cf_clearance" in get_cookies():
+                    driver.get(url)
+                    src = _wait_for_content(driver)
             time.sleep(settle)
             src = driver.page_source or ""
-            low = src.lower()
-            if "just a moment" in low or "verifying you are human" in low:
+            if _is_challenge(src):
                 return Result(status_code=403, text=src, ok=False)
             return Result(status_code=200, text=src, ok=bool(src))
         except Exception as e:

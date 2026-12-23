@@ -2818,6 +2818,91 @@ class TestBrowserDisplayDetection(unittest.TestCase):
         self.assertFalse(available)
 
 
+class TestBrowserClearanceWarmup(unittest.TestCase):
+    """A challenged deep link warms the homepage to earn cf_clearance.
+
+    Measured on Forebet: a direct match fetch stayed on "Just a moment..."
+    for the whole poll window, the homepage returned 200 and set
+    cf_clearance, and the same match URL then returned 200.
+    """
+
+    def test_challenged_deep_link_warms_homepage_then_retries(self):
+        import browser_fetch
+        from unittest import mock
+
+        class _Driver:
+            def __init__(self):
+                self.visited = []
+                self._src = ""
+
+            def set_page_load_timeout(self, seconds):
+                pass
+
+            def get(self, url):
+                self.visited.append(url)
+                if url == "https://site.test/":
+                    self._src = "<html><h1>home</h1></html>"
+                elif self.visited.count(url) == 1:
+                    self._src = ("<html><head><title>Just a moment..."
+                                 "</title></head></html>")
+                else:
+                    self._src = "<html><h1>match</h1></html>"
+
+            @property
+            def page_source(self):
+                return self._src
+
+        driver = _Driver()
+        target = "https://site.test/en/football/matches/a-vs-b"
+
+        def _cookies():
+            if "https://site.test/" in driver.visited:
+                return {"cf_clearance": "token"}
+            return {}
+
+        with mock.patch.object(browser_fetch, "is_available",
+                               return_value=True), \
+             mock.patch.object(browser_fetch, "_launch",
+                               return_value=driver), \
+             mock.patch.object(browser_fetch, "get_cookies",
+                               side_effect=_cookies), \
+             mock.patch("time.sleep"):
+            res = browser_fetch.fetch(target)
+
+        self.assertTrue(res.ok)
+        self.assertIn("https://site.test/", driver.visited,
+                      "the homepage must be visited to earn clearance")
+        self.assertEqual(driver.visited[-1], target)
+        self.assertGreaterEqual(driver.visited.count(target), 2,
+                                "the target is retried once clearance exists")
+
+
+class TestLegacyDistutilsShim(unittest.TestCase):
+    """undetected-chromedriver imports distutils.version, gone since 3.12.
+
+    On Python 3.14 launching the real-browser Cloudflare fallback raised
+    ``No module named 'distutils'`` and every browser fetch failed, so the
+    shim must make the driver's import dependency available.
+    """
+
+    def test_ensure_loose_version_provides_the_driver_dependency(self):
+        import browser_fetch
+        saved = {name: sys.modules.pop(name)
+                 for name in ("distutils", "distutils.version")
+                 if name in sys.modules}
+        try:
+            browser_fetch._ensure_loose_version()
+            from distutils.version import LooseVersion
+            self.assertLess(LooseVersion("120.0.6099.109"),
+                            LooseVersion("121.0.6167.85"))
+            self.assertLess(LooseVersion("120.0"), LooseVersion("120.0.0"))
+            self.assertLess(LooseVersion("1.0"), LooseVersion("1.0a"))
+        finally:
+            for name in ("distutils", "distutils.version"):
+                sys.modules.pop(name, None)
+            sys.modules.update(saved)
+
+
 class TestLeagueWeighting(unittest.TestCase):
     """Per-league sample weighting for ML retraining.
 
