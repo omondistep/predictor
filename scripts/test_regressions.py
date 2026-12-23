@@ -2221,6 +2221,149 @@ class TestTimestampedOutputs(unittest.TestCase):
             self.assertEqual(base.read_text(), "first run")
 
 
+class TestTerminalView(unittest.TestCase):
+    """The card view leads with the same ordered story the terminal prints.
+
+    The terminal summary is the most scannable account of a run, so the HTML
+    card repeats it at the top (league context, flags, result, pick) and keeps
+    the long reasoning/model panels one click away.
+    """
+
+    def _row(self):
+        return {
+            "home": "Alpha", "away": "Beta", "league": "Test League",
+            "date": "2026-11-30", "time": "20:00",
+            "url": "https://example.test/match",
+            "confidence": "High", "market": "1X2", "pick": "Home win",
+            "score_lean": "2-1", "_exp_goals": (1.8, 1.1),
+            "_poisson_probs": (0.55, 0.25, 0.20),
+            "_ml": {"ml_prob_home": 0.50, "ml_prob_draw": 0.24,
+                    "ml_prob_away": 0.26},
+            "forebet": "1",
+            "kelly_stake": 0.025,
+            "all_picks": [],
+            "league_recent": {
+                "rating": "hot",
+                "overall": {"pct": 57.0, "correct": 4, "total": 7},
+                "markets": {"1X2": {"pct": 50.0, "correct": 1, "total": 2}},
+            },
+            "_red_flags": [
+                {"severity": "info", "msg": "note <b>one</b>"},
+                {"severity": "high", "msg": "careful"},
+                {"severity": "critical", "msg": "danger"},
+            ],
+            "stat_fixes": ["implausible avg GF 0.0 nulled"],
+        }
+
+    def test_lines_follow_terminal_order_and_wording(self):
+        import predict as P
+        lines = P._compact_match_lines(self._row(), 3)
+        self.assertEqual([k for k, _ in lines],
+                         ["match", "league", "info", "high", "critical",
+                          "fix", "pick"])
+        text = "\n".join(t for _, t in lines)
+        self.assertIn("3. Alpha vs Beta", text)
+        self.assertIn("Test League", text)
+        self.assertIn("2026-11-30 20:00", text)
+        self.assertIn("🔥 League: 57% (4/7) (7d) | 1X2 50%(1/2)", text)
+        self.assertIn("note <b>one</b>", text)
+        self.assertIn("Pick: Home win (1X2) • High", text)
+        self.assertIn("Score: 2-1", text)
+        self.assertIn("Exp: 1.8-1.1", text)
+        self.assertIn("Forebet agrees — all three: Home ✓", text)
+        self.assertIn("Kelly: 2.5%", text)
+
+    def test_html_leads_with_terminal_view_and_collapses_the_rest(self):
+        import predict as P
+        row = self._row()
+        with tempfile.TemporaryDirectory() as td:
+            out = P._write_html([row], [row["url"]], False, False,
+                                _save_to=Path(td) / "card.html")
+            html = out.read_text()
+        self.assertIn('class="terminal-view"', html)
+        self.assertIn('class="t-pick"', html)
+        self.assertIn('<details class="card-details">', html)
+        self.assertIn("</details>", html)
+        self.assertIn('id="toggleDetails"', html)
+        self.assertNotIn("\x1b", html)
+        # Terminal lines are escaped, never injected as markup.
+        terminal = html[html.index('class="terminal-view"'):
+                        html.index('<details class="card-details">')]
+        self.assertIn("note &lt;b&gt;one&lt;/b&gt;", terminal)
+        self.assertNotIn("note <b>one</b>", terminal)
+
+
+class TestRunLogging(unittest.TestCase):
+    """Every run keeps its terminal output in logs/run_<timestamp>.log.
+
+    The log is a tee of stdout and stderr, so a run can still be read back
+    after the terminal scrollback is gone.  It must never change what the
+    program prints or break a run when the log cannot be opened.
+    """
+
+    def test_tee_stream_duplicates_and_forwards(self):
+        import io
+        import predict as P
+        primary, log = io.StringIO(), io.StringIO()
+        tee = P._TeeStream(primary, log)
+        tee.write("hello")
+        tee.flush()
+        self.assertEqual(primary.getvalue(), "hello")
+        self.assertEqual(log.getvalue(), "hello")
+        # Attributes the tee does not define still come from the real stream.
+        self.assertEqual(tee.getvalue(), "hello")
+        self.assertFalse(tee.isatty())
+
+    def test_run_log_captures_both_streams_and_exit_code(self):
+        import predict as P
+        saved_out, saved_err = sys.stdout, sys.stderr
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                path = P._start_run_log(["links/today.html"], log_dir=td)
+                self.assertIsNotNone(path)
+                print("scraping matches")
+                print("a warning", file=sys.stderr)
+                P._finish_run_log(0)
+                text = path.read_text(encoding="utf-8")
+                self.assertIn("pr links/today.html", text)
+                self.assertIn("scraping matches", text)
+                self.assertIn("a warning", text)
+                self.assertIn("exit=0", text)
+                self.assertTrue((Path(td) / "latest.log").is_symlink())
+        finally:
+            P._finish_run_log()
+            sys.stdout, sys.stderr = saved_out, saved_err
+
+    def test_same_second_runs_get_distinct_files(self):
+        import predict as P
+        saved_out, saved_err = sys.stdout, sys.stderr
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                first = P._start_run_log([], log_dir=td)
+                P._finish_run_log(0)
+                second = P._start_run_log([], log_dir=td)
+                P._finish_run_log(0)
+                self.assertNotEqual(first, second)
+                self.assertEqual(len(list(Path(td).glob("run_*.log"))), 2)
+        finally:
+            P._finish_run_log()
+            sys.stdout, sys.stderr = saved_out, saved_err
+
+    def test_unwritable_log_dir_does_not_break_the_run(self):
+        import predict as P
+        saved_out, saved_err = sys.stdout, sys.stderr
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                blocker = Path(td) / "not-a-dir"
+                blocker.write_text("x")
+                self.assertIsNone(P._start_run_log([], log_dir=blocker / "logs"))
+                self.assertIs(sys.stdout, saved_out)
+                self.assertIs(sys.stderr, saved_err)
+        finally:
+            P._finish_run_log()
+            sys.stdout, sys.stderr = saved_out, saved_err
+
+
 class TestReportOpening(unittest.TestCase):
     """Browser auto-open is opt-out, and single-link runs never do it.
 

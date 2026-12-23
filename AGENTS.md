@@ -104,6 +104,17 @@ A prediction run writes **four** HTML files:
 `predictions/index.html` is navigation only: it links the four files from one
 completed run.
 
+Every run also tees its terminal output into `logs/run_<YYYYmmdd_HHMMSS>.log`
+(`logs/latest.log` points at the newest one), headed by the command and working
+directory and footed by the exit code. Repeated or concurrent runs get separate
+files, and a run never fails because the log could not be opened.
+
+The card view leads each fixture with that same terminal-style quick read in
+monospace (league context → flags → result → pick), and keeps the long
+reasoning, model panels and odds tables behind a per-card **Full analysis**
+disclosure. The compact block is escaped plain text, so team names and flag
+messages cannot inject markup; the terminal output itself is unchanged.
+
 Every generated report name carries a timestamp, so a new prediction run writes
 a **fresh file** instead of replacing the previous output — consecutive runs get
 different, time-differentiated names and older reports stay on disk.

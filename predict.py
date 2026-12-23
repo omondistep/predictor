@@ -13,12 +13,15 @@ stores everything in SQLite, and supports post-match review + calibration.
 """
 
 import argparse
+import atexit
 import os
 import sys
 import re
 import json
+import shlex
 import warnings
 from datetime import datetime
+from html import escape as _escape_html
 from pathlib import Path
 
 # The ML ensemble runs through joblib, which emits one "should be used with
@@ -6230,6 +6233,87 @@ def _three_way_1x2_text(r) -> str:
              f'ML: {_1X2_SHORT.get(t["ml"], "—")}']
     return f'<span style="color:#cbd5e1;">{" · ".join(parts)}</span>'
 
+
+def _compact_match_lines(r, index):
+    """The card view's terminal-style quick read for one match.
+
+    Order and wording follow the text summary ``pr`` prints -- league context,
+    flags, result, pick -- so the HTML leads with the same story the terminal
+    told.  The terminal keeps its ANSI styling inline; this returns plain text
+    as ``(kind, text)`` so the HTML renderer can own its markup.
+    """
+    lines = []
+
+    match_info = f"{r.get('home', '')} vs {r.get('away', '')}"
+    if r.get("league"):
+        match_info += f"  •  {r['league']}"
+    if r.get("date"):
+        match_info += f"  •  {r['date']}"
+        if r.get("time"):
+            match_info += f" {r['time']}"
+    lines.append(("match", f"{index}. {match_info}"))
+
+    lr = r.get("league_recent") or {}
+    ov = lr.get("overall") or {}
+    if ov.get("total", 0) > 0:
+        icon = {"hot": "🔥", "warm": "~", "cold": "❄"}.get(lr.get("rating"), "?")
+        text = (f"{icon} League: {ov['pct']:.0f}% "
+                f"({ov['correct']}/{ov['total']}) (7d)")
+        mkt_parts = [f"{mk} {mv['pct']:.0f}%({mv['correct']}/{mv['total']})"
+                     for mk, mv in (lr.get("markets") or {}).items()]
+        if mkt_parts:
+            text += f" | {' '.join(mkt_parts)}"
+        lines.append(("league", text))
+
+    for rf in r.get("_red_flags") or []:
+        severity = rf.get("severity")
+        kind = ("critical" if severity == "critical"
+                else "high" if severity == "high" else "info")
+        icon = {"critical": "🚩", "high": "⚠", "info": "ℹ️"}[kind]
+        lines.append((kind, f"{icon} {rf.get('msg', '')}"))
+
+    for fix in r.get("stat_fixes") or []:
+        lines.append(("fix", f"🔧 Stat corrected: {fix}"))
+
+    if r.get("actual_home_goals") is not None and r.get("actual_away_goals") is not None:
+        hg, ag = r["actual_home_goals"], r["actual_away_goals"]
+        outcome = r.get("actual_outcome", "")
+        ht_h, ht_a = r.get("ht_home_goals"), r.get("ht_away_goals")
+        ht_str = f"  HT: {ht_h}-{ht_a}" if ht_h is not None and ht_a is not None else ""
+        if r.get("correct_pick") is True:
+            verdict = "✓ Correct"
+        elif r.get("correct_pick") is False:
+            verdict = f"✗ Incorrect (picked {r.get('market', '')}: {r.get('pick', '')})"
+        else:
+            verdict = ""
+        lines.append(("result", f"RESULT: {hg} - {ag} ({outcome}){ht_str}  {verdict}"))
+
+    pick_line = (f"Pick: {r.get('pick', '')} ({r.get('market', '')}) "
+                 f"• {r.get('confidence', '')}")
+    if r.get("score_lean"):
+        pick_line += f" • Score: {r['score_lean']}"
+    eh, ea = r.get("_exp_goals", (None, None))
+    if eh is not None and ea is not None:
+        pick_line += f" • Exp: {eh:.1f}-{ea:.1f}"
+    tw = _three_way_1x2(r)
+    if tw["fb"]:
+        if tw["all_agree"]:
+            pick_line += (f" • Forebet agrees — all three: "
+                          f"{_1X2_SHORT[tw['fb']]} ✓")
+        elif tw["models_agree"]:
+            pick_line += (f" • Poisson + ML: {_1X2_SHORT[tw['poisson']]} · "
+                          f"Forebet: {_1X2_SHORT[tw['fb']]} ✗")
+        else:
+            pick_line += (f" • Forebet: {_1X2_SHORT[tw['fb']]} "
+                          f"(Poisson {_1X2_SHORT.get(tw['poisson'], '—')}, "
+                          f"ML {_1X2_SHORT.get(tw['ml'], '—')})")
+    kelly_pct = (r.get("kelly_stake") or 0) * 100
+    if kelly_pct > 0:
+        pick_line += f" • Kelly: {kelly_pct:.1f}% ({_kelly_interpretation(kelly_pct)})"
+    lines.append(("pick", pick_line))
+    return lines
+
+
 def _fb_1x2_comparison(r):
     """Compare our 1X2 pick against Forebet's 1X2 prediction.
 
@@ -6920,8 +7004,25 @@ def _write_html(results, all_urls, compare_forebet, high_only,
             return '<td style="color:#ef4444;font-weight:700">✗</td>'
         return '<td style="color:#64748b">—</td>'
 
+    def _terminal_view_html(r, index):
+        """The terminal's ordered quick-read, rendered in monospace.
+
+        Mirrors the content and order of the text summary `pr` prints (league
+        context, flags, result, pick) through `_compact_match_lines`, so the
+        top of a card reads like the terminal did.
+        """
+        parts = []
+        for kind, text in _compact_match_lines(r, index):
+            cls = f"t-{kind}"
+            if kind == "league":
+                rating = (r.get("league_recent") or {}).get("rating")
+                if rating in ("hot", "warm", "cold"):
+                    cls += f" {rating}"
+            parts.append(f'<div class="{cls}">{_escape_html(text)}</div>')
+        return '<div class="terminal-view">' + "".join(parts) + "</div>"
+
     rows = []
-    for r in filtered:
+    for _idx, r in enumerate(filtered, 1):
         eh, ea = r.get("_exp_goals", (None, None))
         exp_str = f"{eh:.1f}-{ea:.1f}" if eh is not None else "—"
         hf = r.get("home_form", "")
@@ -7155,6 +7256,9 @@ def _write_html(results, all_urls, compare_forebet, high_only,
   <span class="conf-badge" style="background:{_c(r['confidence'])}">{_star(r['confidence'])} {r['confidence']}</span>
 </div>
 <div class="card-meta">{r.get('league', '')} &middot; {r.get('date', '')} {r.get('time', '')} &middot; <a href="{r['url']}">Forebet</a>{method_tag}</div>
+{_terminal_view_html(r, _idx)}
+<details class="card-details">
+<summary>Full analysis &middot; reasoning, models, odds</summary>
 {summary_banner_html}
 {_draw_risk_badge}
 <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin:8px 0;font-size:0.82em;">
@@ -7228,6 +7332,7 @@ def _write_html(results, all_urls, compare_forebet, high_only,
 </div>''')) if _ml else ""}
 {_comparison_table(r)}
 </div>
+</details>
 </div>""")
 
     # ── Get market accuracy data for summary ──
@@ -7253,6 +7358,20 @@ h2 {{ font-size:1.1rem; margin:16px 0 8px; color:#94a3b8; }}
 .teams {{ font-size:1.1rem; font-weight:700; }}
 .conf-badge {{ font-size:0.75rem; padding:2px 8px; border-radius:4px; color:#fff; font-weight:600; }}
 .card-meta {{ color:#94a3b8; font-size:0.8rem; margin-bottom:10px; }}
+.terminal-view {{ font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:0.78rem; line-height:1.55; background:#0b1220; border:1px solid #1f2a3c; border-radius:6px; padding:8px 10px; margin:4px 0 8px; white-space:pre-wrap; word-break:break-word; }}
+.terminal-view .t-match {{ font-weight:700; color:#f1f5f9; margin-top:6px; }}
+.terminal-view .t-match:first-child {{ margin-top:0; }}
+.terminal-view .t-league {{ color:#93c5fd; }}
+.terminal-view .t-league.hot {{ color:#86efac; }}
+.terminal-view .t-league.warm {{ color:#fde68a; }}
+.terminal-view .t-league.cold {{ color:#fca5a5; }}
+.terminal-view .t-critical {{ color:#fecaca; font-weight:700; }}
+.terminal-view .t-high {{ color:#fcd34d; }}
+.terminal-view .t-info {{ color:#94a3b8; }}
+.terminal-view .t-fix {{ color:#67e8f9; }}
+.terminal-view .t-result {{ color:#60a5fa; font-weight:700; }}
+.terminal-view .t-pick {{ color:#e2e8f0; }}
+.card-details > summary {{ padding:4px 0; font-size:0.82rem; }}
 .card-body {{ font-size:0.85rem; line-height:1.6; }}
 .pick-line {{ font-size:1rem; margin-bottom:8px; }}
 table {{ width:100%; border-collapse:collapse; margin:6px 0; }}
@@ -7365,6 +7484,7 @@ select {{ cursor:pointer; }}
   <option value="evening">Evening (18-00)</option>
   <option value="night">Night (00-06)</option>
 </select>
+<button id="toggleDetails" type="button" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;cursor:pointer;">Expand all</button>
 </div>
 {"".join(rows)}
 
@@ -7491,6 +7611,15 @@ function applyFilters() {{
 [searchInput, filterExp, filterSide, filterConf, filterMarket, filterTicket, filterLeague, filterEdge, filterDrawRisk, filterDate, filterTime].forEach(el => {{
   if (el) el.addEventListener(el.tagName === 'INPUT' ? 'input' : 'change', applyFilters);
 }});
+const detailsToggle = document.getElementById('toggleDetails');
+if (detailsToggle) {{
+  detailsToggle.addEventListener('click', () => {{
+    const open = detailsToggle.dataset.open !== '1';
+    document.querySelectorAll('details.card-details').forEach(d => d.open = open);
+    detailsToggle.dataset.open = open ? '1' : '0';
+    detailsToggle.textContent = open ? 'Collapse all' : 'Expand all';
+  }});
+}}
 applyFilters();
 </script>
 </body>
@@ -9753,10 +9882,124 @@ def ensure_alias():
 
 
 # ─────────────────────────────────────────────
+# Run logging
+# ─────────────────────────────────────────────
+
+class _TeeStream:
+    """Write to the terminal *and* to this run's log file.
+
+    Attributes it does not define are forwarded to the real stream, so
+    libraries probing ``isatty()`` / ``fileno()`` / ``encoding`` keep seeing
+    the terminal they always did.
+    """
+
+    def __init__(self, primary, log_file):
+        self._primary = primary
+        self._log_file = log_file
+
+    def write(self, data):
+        if not isinstance(data, str):
+            data = str(data)
+        try:
+            self._primary.write(data)
+        except Exception:
+            pass
+        try:
+            self._log_file.write(data)
+        except Exception:
+            pass
+        return len(data)
+
+    def flush(self):
+        for stream in (self._primary, self._log_file):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+
+    def __getattr__(self, name):
+        return getattr(self._primary, name)
+
+
+_RUN_LOG = {"file": None, "path": None}
+
+
+def _start_run_log(argv=(), log_dir=None):
+    """Tee this run's stdout/stderr into ``logs/run_<timestamp>.log``.
+
+    Every invocation gets its own file, so repeated or concurrent runs never
+    overwrite each other's output.  Returns the log path, or None when the log
+    cannot be opened (a read-only checkout must still predict).  Calling it
+    twice is a no-op.
+    """
+    if _RUN_LOG["file"] is not None:
+        return _RUN_LOG["path"]
+
+    directory = Path(log_dir) if log_dir else Path(__file__).resolve().parent / "logs"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = directory / f"run_{stamp}.log"
+        n = 1
+        while True:
+            try:
+                # "x" makes the same-second collision check atomic.
+                log_file = open(path, "x", encoding="utf-8", errors="replace")
+                break
+            except FileExistsError:
+                n += 1
+                path = directory / f"run_{stamp}_{n}.log"
+    except OSError:
+        return None
+
+    log_file.write(
+        f"# {datetime.now().isoformat(timespec='seconds')}  "
+        f"{shlex.join(['pr', *map(str, argv)])}\n"
+    )
+    log_file.write(f"# cwd: {Path.cwd()}\n\n")
+    log_file.flush()
+
+    sys.stdout = _TeeStream(sys.stdout, log_file)
+    sys.stderr = _TeeStream(sys.stderr, log_file)
+    _RUN_LOG["file"] = log_file
+    _RUN_LOG["path"] = path
+
+    latest = directory / "latest.log"
+    try:
+        if latest.is_symlink():
+            latest.unlink()
+        if not latest.exists():
+            latest.symlink_to(path.name)
+    except OSError:
+        pass
+
+    atexit.register(_finish_run_log)
+    return path
+
+
+def _finish_run_log(exit_code=None):
+    """Close this run's log (idempotent; also called from the __main__ guard)."""
+    log_file = _RUN_LOG["file"]
+    if log_file is None:
+        return
+    _RUN_LOG["file"] = None
+    status = "" if exit_code is None else f" exit={exit_code}"
+    try:
+        log_file.write(
+            f"\n# run finished {datetime.now().isoformat(timespec='seconds')}{status}\n"
+        )
+        log_file.flush()
+        log_file.close()
+    except Exception:
+        pass
+
+
+# ─────────────────────────────────────────────
 # Main CLI
 # ─────────────────────────────────────────────
 
 def main():
+    _start_run_log(sys.argv[1:])
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
     parser = argparse.ArgumentParser(
         description="Football Match Predictor v2 — Forebet-powered analysis",
@@ -10256,4 +10499,18 @@ def _save_html_output(results, match_urls, compare_forebet, high_only, pred_dir,
 
 
 if __name__ == "__main__":
-    main()
+    _exit_code = 0
+    try:
+        main()
+    except SystemExit as _exc:
+        _exit_code = (_exc.code if isinstance(_exc.code, int)
+                      else (0 if _exc.code is None else 1))
+        raise
+    except KeyboardInterrupt:
+        _exit_code = 130
+        raise
+    except BaseException:
+        _exit_code = 1
+        raise
+    finally:
+        _finish_run_log(_exit_code)
