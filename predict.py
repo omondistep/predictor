@@ -771,7 +771,7 @@ def _rec_min():
     from pathlib import Path
     try:
         cfg = json.loads(
-            Path(__file__).parent / "data" / "prediction_config.json"
+            Path(__file__).parent / "seed" / "data" / "prediction_config.json"
             .read_text()
         )
         return cfg.get("recent_fb_min_samples", _def_rec_min)
@@ -783,7 +783,7 @@ def _rec_k():
     from pathlib import Path
     try:
         cfg = json.loads(
-            Path(__file__).parent / "data" / "prediction_config.json"
+            Path(__file__).parent / "seed" / "data" / "prediction_config.json"
             .read_text()
         )
         return cfg.get("recent_fb_cred_k", _def_rec_k)
@@ -795,7 +795,7 @@ def _rec_boost():
     from pathlib import Path
     try:
         cfg = json.loads(
-            Path(__file__).parent / "data" / "prediction_config.json"
+            Path(__file__).parent / "seed" / "data" / "prediction_config.json"
             .read_text()
         )
         return cfg.get("recent_fb_max_boost", _def_rec_boost)
@@ -854,7 +854,7 @@ def _banker_min_pct():
     from pathlib import Path
     try:
         cfg = json.loads(
-            Path(__file__).parent / "data" / "prediction_config.json"
+            Path(__file__).parent / "seed" / "data" / "prediction_config.json"
             .read_text()
         )
         return cfg.get("banker_min_pct", _def_banker_min_pct)
@@ -4792,7 +4792,7 @@ def _odds_floors():
     from pathlib import Path
     try:
         cfg = json.loads(
-            Path(__file__).parent / "data" / "prediction_config.json"
+            Path(__file__).parent / "seed" / "data" / "prediction_config.json"
             .read_text()
         )
         return cfg.get("odds_floors", _def_odds_floors)
@@ -6484,7 +6484,7 @@ def _publish_every():
     from pathlib import Path
     try:
         cfg = json.loads(
-            Path(__file__).parent / "data" / "prediction_config.json"
+            Path(__file__).parent / "seed" / "data" / "prediction_config.json"
             .read_text()
         )
         return cfg.get("publish_every", _def_publish_every)
@@ -6983,7 +6983,7 @@ def _conf_base():
     from pathlib import Path
     try:
         cfg = json.loads(
-            Path(__file__).parent / "data" / "prediction_config.json"
+            Path(__file__).parent / "seed" / "data" / "prediction_config.json"
             .read_text()
         )
         return cfg.get("conf_base", _def_conf_base)
