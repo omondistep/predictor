@@ -517,9 +517,6 @@ def step5_fusion(data: dict, ctx: dict, xg: dict, vecs: dict) -> dict:
     # at emission in predict.py, not to the internal signal.
     try:
         p_home, p_draw, p_away = _p._outcome_calibrate_1x2(p_home, p_draw, p_away)
-        _p_y_cal = _p._outcome_calibrate_btts(p_btts_y)
-        if _p_y_cal is not None:
-            p_btts_y, p_btts_n = _p_y_cal, 1.0 - _p_y_cal
         method_parts.append("outcome-isotonic")
     except Exception:
         pass

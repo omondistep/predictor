@@ -39,6 +39,7 @@ import league_stats  # noqa: E402
 from predict import _resolve_league_prefix  # noqa: E402
 
 _WARNING_RE = re.compile(r"Unreliable league \((\d+)% accuracy, (\d+) matches\)")
+_MD_ROW_RE = re.compile(r"^\| (.+?) \| (\d+)% / n=(\d+) \|")
 _CARD_RE = re.compile(r'<div class="card" data-match-id=')
 _META_RE = re.compile(r'<div class="card-meta">(.*?)</div>', re.S)
 
@@ -68,6 +69,27 @@ def parse_warnings(path: Path) -> list[dict]:
         out[key] = out.get(key, 0) + 1
     return [{"league": k[0], "shown_pct": k[1], "shown_n": k[2], "cards": n}
             for k, n in sorted(out.items())]
+
+
+def parse_audit_md(path: Path) -> list[dict]:
+    """Recover the warned competitions from an existing audit markdown.
+
+    The per-competition table stores each warning as ``P% / n=N``.
+    """
+    out: dict[tuple[str, int, int], int] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        m = _MD_ROW_RE.match(line)
+        if m:
+            key = (m.group(1), int(m.group(2)), int(m.group(3)))
+            out[key] = out.get(key, 0) + 1
+    return [{"league": k[0], "shown_pct": k[1], "shown_n": k[2], "cards": n}
+            for k, n in sorted(out.items())]
+
+
+def load_warnings(source: Path) -> list[dict]:
+    if source.suffix == ".md":
+        return parse_audit_md(source)
+    return parse_warnings(source)
 
 
 def oldest_pool_info(prefix: str) -> dict:
@@ -287,11 +309,17 @@ def main() -> None:
     else:
         candidates = [p for p in (ROOT / "predictions").glob("*.html")
                       if "Unreliable league" in p.read_text(encoding="utf-8", errors="replace")]
-        if not candidates:
-            raise SystemExit("no report containing 'Unreliable league' was found")
-        source = max(candidates, key=lambda p: p.stat().st_mtime)
+        if candidates:
+            source = max(candidates, key=lambda p: p.stat().st_mtime)
+        else:
+            # The source report may have been removed (36h retention).  The
+            # audit markdown keeps the warned competitions; rebuild its
+            # per-competition numbers from the current league_stats.
+            source = ROOT / "reports" / "unreliable_league_audit.md"
+            if not source.exists():
+                raise SystemExit("no report containing 'Unreliable league' was found")
 
-    warnings = parse_warnings(source)
+    warnings = load_warnings(source)
     if not warnings:
         raise SystemExit(f"no 'Unreliable league' warnings found in {source}")
     rows = build_rows(warnings)

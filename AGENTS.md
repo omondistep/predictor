@@ -479,11 +479,76 @@ unaffected by any of this.
 Never repair a rejected price — which slot is wrong is unknowable. Classify the
 row and treat the price as missing.
 
+## Canonical calibration rows
+
+`calibration_log` accumulates one row per prediction run and per candidate
+pick, so a single match easily carries several rows for the same pick (a
+result-time log plus a `store_market_results` pass) and several rows for the
+same market line (repeated runs, Over/Under pairs). Consumers that measure
+"the pick's" accuracy or fit a per-line isotonic map need exactly one row per
+match (the current primary pick) and one observation per (match, market,
+line). Two helpers in `database.py` provide that:
+
+- `get_canonical_calibration_rows()` — one row per resolved match: the row
+  whose (market, our_prediction, confidence) matches the match's stored
+  primary pick. Duplicates collapse to the earliest row; among rows sharing
+  the earliest `created_at` the one with a non-null `model_prob` wins.
+- `get_canonical_outcome_observations()` — one observation per
+  (match_id, market, line) for O/U lines 1.5/2.5/3.5 and BTTS Yes. Over and
+  Under collapse onto the Over side (`p_over` / `y_over`); Yes and No onto
+  the Yes side (`p_yes` / `y_yes`). Lines outside 1.5/2.5/3.5 are not
+  observed (the 4.5/5.5 high lines are out of scope for the O/U maps).
+
+Writers were also cleaned up so future pollution stops:
+
+- `update_result()` inserts the primary row only if no row for
+  (match_id, market, our_prediction, confidence) exists.
+- `store_market_results()` skips the match's primary pick (update_result
+  logs it) and dedupes on the same key, so repeated runs add no duplicates.
+
+The canonical rows/observations are what the calibration consumers read:
+`calibration_learner.analyze_calibration()`, `_fit_outcome_maps()` (O/U
+per-line maps), `calibration_report()`, `_auto_calibrate_thresholds()`
+(threshold tightening), the `database.py` accuracy helpers
+(`get_calibration_summary`, `get_market_accuracy`, `get_market_accuracy_history`,
+`get_league_accuracy`), `league_stats._build_index()` (one record per
+fixture + selection; O/U observations are expanded to their Over and Under
+sides, BTTS to Yes and No) and `scripts/bettor.py audit`. Historical
+(pre-cleanup) rows are still deduped by the same rules, so old duplicates
+do not count.
+
+### Dropped and refit legacy maps
+
+Measured on clean canonical rows (chronological cutoffs, deduped
+observations), these legacy `calibration_params.json` "markets" maps and
+"outcomes" were dispositioned:
+
+- **BTTS** — dropped (both the legacy map and the BTTS outcome map). Its
+  measured Yes rate sits at its base rate, and a refit map made it worse
+  out-of-sample.
+- **DC** — dropped (mixed/harmful on clean rows). Its raw value is kept.
+- **DNB** — kept, but refit cleanly from the stored 1X2 probabilities:
+  DNB is the 1X2 distribution conditioned on a non-draw, so Home's DNB
+  probability is p_home/(p_home+p_draw) (Away's is the mirror) and draws
+  are excluded. `fit_dnb_market_map()` in `calibration_learner.py` fits
+  the isotonic map; `calibration_params.json` now carries only
+  `markets: {DNB}`.
+- **1X2 / O/U legacy single-curve maps** — removed; the per-outcome
+  (Home/Draw/Away) and per-line (Over 1.5/2.5/3.5) outcome maps remain.
+
 ## Calibration
 
-The ensemble is systematically overconfident. Measured over 16,179 resolved
-matches: stated 52.8% vs realised 49.1% (global multiplier **0.931**), varying
-by bucket (0.904 at the 40–50% bucket up to 0.960 at 70–80%).
+`scripts/audit_reliability.py::calibration()` measures the **production 1X2
+ensemble** (measured profile + Forebet + guard-validated 40% market anchor)
+and uses each bucket's **actual mean stated probability**, not the bucket's
+upper bound. Measured over 34,705 resolved rows the blend is slightly
+**under**confident: stated 48.1% vs realised 50.8% (global multiplier
+**1.056**; per-bucket ×1.007 at 30–40% up to ×1.157 at 70–80%).
+
+The earlier "systematically overconfident ×0.931" reading came from scoring a
+50/50 Poisson+ML average that ignored Forebet and the market anchor, and
+labelling every 40–50% pick as 50%. Both defects inflated stated probability by
+~5 points and flipped the sign; do not restore that calculation.
 
 `reliable_report.py` multiplies every displayed probability by the measured
 factor for its bucket, so the number on screen is the one history says to
@@ -492,11 +557,13 @@ gate output — realised accuracy is High 59.7%, Medium-High 53.0%, Medium 43.7%
 Low 29.4%.
 
 `bettor.py audit` [A] reports calibration **per market**, not pooled: pooling
-mixed base rates (DC ~85%, 1X2 ~40%) and read as spurious "underconfidence".
+mixed base rates (DC ~74%, 1X2 ~47%) and read as spurious "underconfidence".
 Per market the model is mostly *over*confident where it matters (1X2 High
-52.6% vs 60% target, O/U Low 24.4% vs 30%, DNB Near Certain 25.8% vs 70%), so
+60.1% vs 60% target, O/U Low 30.2% vs 30%, DNB Near Certain 28.6% vs 70%), so
 confidence relabeling was evaluated and rejected — the RELIABLE ledger already
 measures each (market, selection, confidence) bucket against its own base rate.
+`bettor.py audit` now reads the canonical rows (one per resolved match), so its
+numbers match the cleaned ledger.
 
 ## League sample weighting during retraining
 
@@ -576,6 +643,25 @@ The performance gate is unchanged: these are model probabilities, not a claim
 of betting edge. The ledger still requires a bucket to beat its own base rate
 before any pick is staked.
 
+## Ensemble weighting and price gating (Dec 2026)
+
+1X2 and O/U 2.5 profiles are re-fitted chronologically on stored component
+probabilities; stale `component_accuracy` attribution is not blended in.
+
+- **1X2** `.25 Poisson / .60 ML / .15 Forebet` (34,705 rows; test log loss
+  `0.9995` vs `1.0055` old, accuracy 51.7% vs 50.8%). A de-vigged 1X2 market
+  anchor (`MARKET_ANCHOR_WEIGHT = 0.40`) applies only when
+  `odds_guard.validate_1x2()` passes (guard-valid holdout 0.9309 → 0.9182).
+- **O/U 2.5** `.30 Poisson / .60 ML / .10 Forebet` (2,678 rows; ML alone log
+  loss `0.6619` vs Forebet `0.7304`; every expanding fold fitted a 0.93–1.00
+  ML share among the two). `OU_MARKET_ANCHOR_WEIGHT = 0.40` applies only when
+  `odds_guard.validate_ou()` passes (guard-valid holdout 0.6687 → 0.6628).
+- **Per-league ML damping** requires the house 25-match floor and a measured
+  `use_ml=False`; the pooled `default` bucket is no longer penalised.
+- `synthesis.py` derives Forebet direction from Forebet's own percentages and
+  prices every market only through `odds_guard`; rejected odds never affect
+  consensus or edge.
+
 ## Recent-performance fixes (Oct 2026)
 
 Measured on ex-ante 1X2 picks, Jul–Oct 2026 (9,145 rows). Created-after-kickoff
@@ -619,6 +705,7 @@ rows are excluded from the measurement but not yet from ML training.
 | `pr --today` | Auto-fetch today's + tonight's (00:00–06:00) matches per league → `links/today.html` |
 | `pr links/today.html` | Same thing — refetches the slate first if it was built on an earlier date |
 | `pr --today --days 30 --high-leagues` | Fetch a 30-day slate containing only leagues with measured 1X2 accuracy ≥70% over ≥30 resolved picks → `links/high_30d.html`. Tune with `--min-league-accuracy` / `--min-league-matches`; `--out` overrides the path. Daily auto-refresh of that file reuses the parameters in its header |
+| `pr --hot --today` (or `--tomorrow` / `--weekday` / `--weekend`) | Keep only leagues in good form: HOT/WARM over the last 7 days (the same rating as the card view's League (7d) badge), or — when the 7-day sample is too thin to rate — a long-run base-relative score ≥60 over ≥30 resolved picks → `links/hot_1d.html`, `links/hot_weekday.html`, … The `hot=1` header parameter is re-applied when the slate auto-refreshes |
 | `pr --no-refresh <file>` | Predict a generated slate exactly as it sits on disk |
 | `pr consensus` / `pr agreement` | Filter the latest card view to 1X2 consensus picks: all three sources agree, or Poisson + ML agree while Forebet differs |
 | `pr output` | Filter the latest card view to picks whose exact competition is measured **above its own base rate** *and* where Poisson, ML and Forebet all agree on the 1X2 outcome → `predictions/output_<ts>.html`. Reserve/youth and draw-risk-capped cards are always removed; the weaker `models` tier is not kept |
@@ -656,16 +743,30 @@ plain warning rather than a silent success. That combination is what made the
 bettor card report "no bets" on a slate that had been overtaken by time.
 
 Custom slates carry their generation parameters in the same header:
-`[days=30 high=1 acc=70 n=30]`. A slate named `high_<N>d.html` or
-`today_<N>d.html` is treated as daily (like `today.html`) rather than rolling
-(like `weekday.html`), and `pr <file>` refreshes it with the parameters from
-that header. The high-league filter matches the feed's `Country — League`
-label against `calibration_log` via `_norm_league_key()` in `predict.py`, so
+`[days=30 high=1 acc=70 n=30]` or `[days=1 hot=1]`. A slate named
+`high_<N>d.html`, `hot_<N>d.html`, `high_hot_<N>d.html` or `today_<N>d.html` is
+treated as daily (like `today.html`) rather than rolling (like
+`weekday.html`), and `pr <file>` refreshes it with the parameters from that
+header. The high-league filter matches the feed's `Country — League` label
+against `calibration_log` via `_norm_league_key()` in `predict.py`, so
 "measured accuracy" means the same thing it does in `pr --calibrate`. Leagues
 with no resolved history are dropped, not assumed good. At the 70%/n=30 default
 very few leagues clear the bar (overall 1X2 accuracy is ~52%), so the filter
 prints the best rejected leagues to make lowering the threshold an informed
 choice rather than a guess.
+
+The hot-league filter (`--hot-leagues` / `--hot`) uses the same exact-league
+index but asks a two-step question. First, recent form: a competition with a
+usable 7-day sample is kept when it is HOT or WARM and dropped when it is COLD
+(the thresholds are `_recent_rating()`'s, shared with the card view's League
+(7d) badge: ≥5 scored picks, +5pt edge for hot, ≥ −2pt for warm). A
+competition whose 7-day sample is too thin to rate falls back to its long-run
+record, kept when the base-relative score is ≥60 (50 = own base rate) over ≥30
+resolved picks. Unknown at both scales is dropped, never assumed good. The
+recent-only version of this rule blocked nearly every fixture: only ~250 of
+1,299 measured competitions have 5+ scored picks in a week. It applies to
+`--today`, `--tomorrow`, `--weekday` and `--weekend`, and composes with
+`--high-leagues`.
 
 ## Long Slates: incremental output and `--workers`
 

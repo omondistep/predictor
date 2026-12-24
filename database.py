@@ -885,24 +885,214 @@ def update_result(match_id: int, home_goals: int, away_goals: int,
             odds = _pick_odds(match, market, pick)
 
         if our_correct is not None:
-            conn.execute("""
-                INSERT INTO calibration_log
-                    (league, match_id, our_prediction, actual_result,
-                     correct, confidence, forebet_pred, forebet_correct,
-                     method_used, market, stake, odds, model_prob)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                match["league"], match_id, match["our_prediction"], result,
-                our_correct, match["our_confidence"], match["forebet_pred"], fb_correct,
-                match["method_used"], match["our_market"],
-                match["our_stake"], odds, match["our_probability"]
-            ))
-            # Update league stats
-            _update_league_stats(conn, match["league"])
-            # Update component accuracy
-            _update_component_accuracy(conn, match, our_correct)
+            # Repeated result updates must not duplicate the primary row
+            # (repeated runs of the same finished match would otherwise
+            # inflate every count downstream of calibration_log).
+            existing = conn.execute(
+                "SELECT 1 FROM calibration_log WHERE match_id = ? AND market = ? "
+                "AND our_prediction = ? AND confidence = ?",
+                (match_id, match["our_market"], match["our_prediction"],
+                 match["our_confidence"])).fetchone()
+            if existing is None:
+                conn.execute("""
+                    INSERT INTO calibration_log
+                        (league, match_id, our_prediction, actual_result,
+                         correct, confidence, forebet_pred, forebet_correct,
+                         method_used, market, stake, odds, model_prob)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    match["league"], match_id, match["our_prediction"], result,
+                    our_correct, match["our_confidence"], match["forebet_pred"], fb_correct,
+                    match["method_used"], match["our_market"],
+                    match["our_stake"], odds, match["our_probability"]
+                ))
+                # Update league stats
+                _update_league_stats(conn, match["league"])
+                # Update component accuracy
+                _update_component_accuracy(conn, match, our_correct)
     conn.commit()
     conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Canonical calibration rows
+# ---------------------------------------------------------------------------
+#
+# ``calibration_log`` accumulates one row per prediction run and per
+# candidate pick, so a single match easily carries several rows for the
+# same pick (a result-time log plus a ``store_market_results`` pass) and
+# several rows for the same market line (repeated runs, Over/Under
+# pairs). Consumers that measure "the pick's" accuracy or fit a
+# per-line isotonic map need exactly one row per match (the primary
+# pick) and one observation per (match, market, line).
+
+
+_CANONICAL_SELECT = """
+    SELECT
+        c.id, c.league, c.match_id, c.our_prediction, c.actual_result,
+        c.correct, c.confidence, c.forebet_pred, c.forebet_correct,
+        c.method_used, c.market, c.stake, c.odds, c.model_prob,
+        c.created_at,
+        m.our_market AS m_our_market,
+        m.our_prediction AS m_our_prediction,
+        m.our_confidence AS m_our_confidence,
+        m.actual_home_goals, m.actual_away_goals,
+        m.poisson_prob_home, m.poisson_prob_draw, m.poisson_prob_away,
+        m.ml_prob_home, m.ml_prob_draw, m.ml_prob_away,
+        m.forebet_prob_home, m.forebet_prob_draw, m.forebet_prob_away,
+        m.league AS m_league,
+        m.odds_home, m.odds_draw, m.odds_away,
+        m.odds_over25, m.odds_under25, m.odds_btts_yes, m.odds_btts_no,
+        m.reviewed_at
+    FROM calibration_log c
+    JOIN matches m ON m.id = c.match_id
+    WHERE m.actual_home_goals IS NOT NULL
+      AND m.actual_away_goals IS NOT NULL
+    ORDER BY c.created_at ASC, c.id ASC
+"""
+
+
+def _is_primary_calibration_row(row) -> bool:
+    """True when a calibration row is the match's current primary pick.
+
+    The primary is the row whose (market, our_prediction, confidence)
+    matches the match record's stored primary fields.
+    """
+    return (
+        row["market"] is not None
+        and row["m_our_market"] is not None
+        and row["market"] == row["m_our_market"]
+        and row["our_prediction"] == row["m_our_prediction"]
+        and row["confidence"] == row["m_our_confidence"]
+    )
+
+
+def get_canonical_calibration_rows() -> list:
+    """One calibration row per resolved match: the row matching the
+    match's stored primary pick (market/prediction/confidence).
+
+    Duplicates from repeated prediction runs collapse to the earliest
+    row; among rows sharing the earliest ``created_at`` the one with a
+    non-null ``model_prob`` wins. Rows without a matching primary are
+    dropped. Each returned dict carries the calibration_log columns
+    plus the joined match fields (actual scores, stated component
+    probabilities, ``reviewed_at``) the analysis consumers need.
+    """
+    conn = get_db()
+    rows = conn.execute(_CANONICAL_SELECT).fetchall()
+    conn.close()
+
+    best = {}
+    for row in rows:
+        if not _is_primary_calibration_row(row):
+            continue
+        key = (row["created_at"],
+               0 if row["model_prob"] is not None else 1,
+               row["id"])
+        cur = best.get(row["match_id"])
+        if cur is None or key < cur[0]:
+            best[row["match_id"]] = (key, row)
+
+    out = [entry[1] for entry in best.values()]
+    out.sort(key=lambda r: (r["created_at"], r["id"]))
+    return [dict(r) for r in out]
+
+
+def _ou_line_of_pick(pred: str):
+    """Line number of an O/U pick ("Over/Under 2.5"), or None."""
+    import re
+    if not pred:
+        return None
+    m = re.search(r"(\d+\.?\d*)\s*$", pred.strip())
+    if not m:
+        return None
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return None
+
+
+def get_canonical_outcome_observations() -> list:
+    """One observation per (match_id, market, line).
+
+    O/U observations collapse Over/Under pairs onto the Over side
+    (``p_over`` / ``y_over``); BTTS collapses Yes/No onto the Yes side
+    (``p_yes`` / ``y_yes``). Observations come from resolved matches
+    and rows that carry a stored ``model_prob``; duplicates from
+    repeated prediction runs collapse to the earliest row.
+
+    Each record also carries ``match_id``, ``created_at`` and the row's
+    league labels (``league`` / ``m_league``) so consumers can group
+    by competition without re-joining.
+    """
+    conn = get_db()
+    rows = conn.execute("""
+        SELECT c.id, c.match_id, c.market, c.our_prediction, c.model_prob,
+               c.correct, c.created_at, c.league,
+               m.league AS m_league
+        FROM calibration_log c
+        JOIN matches m ON m.id = c.match_id
+        WHERE m.actual_home_goals IS NOT NULL
+          AND m.actual_away_goals IS NOT NULL
+          AND c.market IN ('O/U', 'BTTS')
+          AND c.model_prob IS NOT NULL
+          AND c.correct IS NOT NULL
+    """).fetchall()
+    conn.close()
+
+    best = {}
+    for row in rows:
+        if row["market"] == "O/U":
+            line = _ou_line_of_pick(row["our_prediction"] or "")
+            if line is None or line not in (1.5, 2.5, 3.5):
+                continue
+            key = (row["match_id"], "O/U", line)
+        else:  # BTTS: only the Yes side is observed
+            key = (row["match_id"], "BTTS", "Yes")
+        cur = best.get(key)
+        if cur is None or (row["created_at"], row["id"]) < (cur["created_at"], cur["id"]):
+            best[key] = row
+
+    out = []
+    for key in sorted(best, key=lambda k: (k[0], k[1], str(k[2]))):
+        row = best[key]
+        if row["market"] == "O/U":
+            pred = row["our_prediction"] or ""
+            if pred.startswith("Over"):
+                p = row["model_prob"]
+                y = int(row["correct"])
+            else:
+                p = 1.0 - row["model_prob"]
+                y = 1 - int(row["correct"])
+            out.append({
+                "match_id": row["match_id"],
+                "market": "O/U",
+                "line": key[2],
+                "p_over": float(p),
+                "y_over": int(y),
+                "created_at": row["created_at"],
+                "league": row["league"],
+                "m_league": row["m_league"],
+            })
+        else:
+            pred = row["our_prediction"] or ""
+            if pred.startswith("Yes"):
+                p = row["model_prob"]
+                y = int(row["correct"])
+            else:
+                p = 1.0 - row["model_prob"]
+                y = 1 - int(row["correct"])
+            out.append({
+                "match_id": row["match_id"],
+                "market": "BTTS",
+                "line": "Yes",
+                "p_yes": float(p),
+                "y_yes": int(y),
+                "created_at": row["created_at"],
+                "league": row["league"],
+                "m_league": row["m_league"],
+            })
+    return out
 
 
 def _update_component_accuracy(conn, match: dict, our_correct: int):
@@ -959,53 +1149,57 @@ def _update_league_stats(conn, league: str):
 
 
 def get_calibration_summary() -> dict:
-    """Get overall accuracy stats."""
-    conn = get_db()
-    rows = conn.execute("""
-        SELECT
-            COUNT(*) as total,
-            SUM(correct) as our_correct,
-            SUM(forebet_correct) as fb_correct
-        FROM calibration_log
-    """).fetchone()
+    """Get overall accuracy stats.
 
-    by_league = conn.execute("""
-        SELECT league,
-               COUNT(*) as total,
-               SUM(correct) as our_correct,
-               ROUND(100.0 * SUM(correct) / COUNT(*), 1) as our_pct
-        FROM calibration_log
-        GROUP BY league
-        ORDER BY total DESC
-    """).fetchall()
+    Uses the canonical rows (one per resolved match, primary pick only),
+    so repeated-run and candidate duplicates do not inflate the counts.
+    """
+    rows = get_canonical_calibration_rows()
+    total = len(rows)
+    our_correct = sum(int(r["correct"]) for r in rows if r["correct"] is not None)
+    fb_correct = sum(int(r["forebet_correct"]) for r in rows
+                     if r["forebet_correct"] is not None)
 
-    by_confidence = conn.execute("""
-        SELECT confidence,
-               COUNT(*) as total,
-               SUM(correct) as correct,
-               ROUND(100.0 * SUM(correct) / COUNT(*), 1) as pct
-        FROM calibration_log
-        GROUP BY confidence
-        ORDER BY CASE confidence
-            WHEN 'Near Certain' THEN 1
-            WHEN 'High' THEN 2
-            WHEN 'Medium-High' THEN 3
-            WHEN 'Medium' THEN 4
-            WHEN 'Low' THEN 5
-        END
-    """).fetchall()
+    by_league = {}
+    by_confidence = {}
+    order_league = []
+    order_conf = []
+    for r in rows:
+        league = r["league"] or "unknown"
+        conf = r["confidence"] or "unknown"
+        d = by_league.setdefault(league, {"total": 0, "our_correct": 0})
+        d["total"] += 1
+        if r["correct"] is not None:
+            d["our_correct"] += int(r["correct"])
+        if league not in order_league:
+            order_league.append(league)
+        d2 = by_confidence.setdefault(conf, {"total": 0, "correct": 0})
+        d2["total"] += 1
+        if r["correct"] is not None:
+            d2["correct"] += int(r["correct"])
+        if conf not in order_conf:
+            order_conf.append(conf)
 
-    conn.close()
+    def _pct(our, total):
+        return round(100.0 * our / total, 1) if total else 0
+
     return {
-        "total": rows["total"] if rows else 0,
-        "our_correct": rows["our_correct"] if rows else 0,
-        "our_pct": round(100.0 * rows["our_correct"] / rows["total"], 1)
-            if rows and rows["total"] else 0,
-        "fb_correct": rows["fb_correct"] if rows else 0,
-        "fb_pct": round(100.0 * rows["fb_correct"] / rows["total"], 1)
-            if rows and rows["total"] else 0,
-        "by_league": [dict(r) for r in by_league],
-        "by_confidence": [dict(r) for r in by_confidence],
+        "total": total,
+        "our_correct": our_correct,
+        "our_pct": _pct(our_correct, total),
+        "fb_correct": fb_correct,
+        "fb_pct": _pct(fb_correct, total),
+        "by_league": [
+            {"league": k, "total": by_league[k]["total"],
+             "our_correct": by_league[k]["our_correct"],
+             "our_pct": _pct(by_league[k]["our_correct"], by_league[k]["total"])}
+            for k in order_league
+        ],
+        "by_confidence": [
+            {"confidence": k, "total": by_confidence[k]["total"],
+             "pct": _pct(by_confidence[k]["correct"], by_confidence[k]["total"])}
+            for k in order_conf
+        ],
     }
 
 
@@ -1030,14 +1224,13 @@ def get_component_accuracy(component: str = None, league: str = None, market: st
 
 
 def get_league_accuracy(league: str) -> float:
-    """Get accuracy for a specific league."""
-    conn = get_db()
-    row = conn.execute("""
-        SELECT ROUND(100.0 * SUM(correct) / COUNT(*), 1) as pct
-        FROM calibration_log WHERE league = ?
-    """, (league,)).fetchone()
-    conn.close()
-    return row["pct"] if row and row["pct"] else 0
+    """Get accuracy for a specific league (canonical rows only)."""
+    rows = [r for r in get_canonical_calibration_rows() if (r["league"] or "unknown") == league]
+    total = len(rows)
+    correct = sum(int(r["correct"]) for r in rows if r["correct"] is not None)
+    if not total:
+        return 0
+    return round(100.0 * correct / total, 1)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1442,7 +1635,9 @@ def store_market_results(match_id: int, all_picks: list, actual_home_goals: int,
         return
 
     conn = get_db()
-    match = conn.execute("SELECT league, method_used FROM matches WHERE id = ?", (match_id,)).fetchone()
+    match = conn.execute(
+        "SELECT league, method_used, our_market, our_prediction, our_confidence "
+        "FROM matches WHERE id = ?", (match_id,)).fetchone()
     if not match:
         conn.close()
         return
@@ -1463,6 +1658,22 @@ def store_market_results(match_id: int, all_picks: list, actual_home_goals: int,
             "No": match_data.get("odds_btts_no"),
         }
 
+    # The match's stored primary pick is already logged by update_result
+    # (or by this loop's first pass); candidate rows for it must not be
+    # inserted a second time.
+    primary_key = None
+    if match["our_market"] is not None:
+        primary_key = (match["our_market"], match["our_prediction"],
+                       match["our_confidence"])
+
+    # Dedupe on (match_id, market, our_prediction, confidence) so
+    # repeated prediction runs do not pile up duplicate rows.
+    existing_keys = {
+        (r[0], r[1], r[2], r[3])
+        for r in conn.execute(
+            "SELECT match_id, market, our_prediction, confidence FROM calibration_log")
+    }
+
     # Extract Forebet's prediction for each market from match_data
     fb_pred_1x2 = (match_data or {}).get("forebet_pred") if match_data else None
     fb_over25_pct = (match_data or {}).get("forebet_over25_pct") if match_data else None
@@ -1473,6 +1684,14 @@ def store_market_results(match_id: int, all_picks: list, actual_home_goals: int,
         pick = p.get("pick", "")
         model_prob = p.get("model_prob")
         confidence = p.get("confidence", "")
+
+        # The primary pick is logged by update_result; skip it here.
+        if primary_key is not None and (market, pick) == (primary_key[0], primary_key[1]):
+            continue
+        row_key = (match_id, market, pick, confidence)
+        if row_key in existing_keys:
+            continue
+        existing_keys.add(row_key)
 
         correct = None
         if market == "1X2":
@@ -1546,64 +1765,50 @@ def store_market_results(match_id: int, all_picks: list, actual_home_goals: int,
 
 
 def get_market_accuracy(market: str = None, league: str = None, days_back: int = 365) -> list:
-    """Get per-market accuracy stats from calibration_log."""
-    conn = get_db()
+    """Get per-market accuracy stats from the canonical rows."""
     cutoff = (datetime.now() - timedelta(days=days_back)).strftime("%Y-%m-%d")
-
-    query = """
-        SELECT market,
-               COUNT(*) as total,
-               SUM(correct) as correct,
-               ROUND(100.0 * SUM(correct) / COUNT(*), 1) as accuracy
-        FROM calibration_log
-        WHERE created_at >= ?
-    """
-    params = [cutoff]
-
-    if market:
-        query += " AND market = ?"
-        params.append(market)
-    if league:
-        query += " AND league = ?"
-        params.append(league)
-
-    query += " GROUP BY market ORDER BY total DESC"
-    rows = conn.execute(query, params).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    agg = {}
+    for r in get_canonical_calibration_rows():
+        if days_back and r["created_at"] < cutoff:
+            continue
+        if market is not None and r["market"] != market:
+            continue
+        if league is not None and (r["league"] or "unknown") != league:
+            continue
+        d = agg.setdefault(r["market"] or "default", {"total": 0, "correct": 0})
+        d["total"] += 1
+        if r["correct"] is not None:
+            d["correct"] += int(r["correct"])
+    out = []
+    for m in sorted(agg, key=lambda k: -agg[k]["total"]):
+        d = agg[m]
+        out.append({
+            "market": m,
+            "total": d["total"],
+            "correct": d["correct"],
+            "accuracy": round(100.0 * d["correct"] / d["total"], 1) if d["total"] else 0,
+        })
+    return out
 
 
 def get_market_accuracy_history(market: str, days_back: int = 365, window: int = 50) -> list:
-    """Get rolling accuracy history for a market (for trend charts)."""
-    conn = get_db()
+    """Rolling accuracy history for a market (canonical rows only)."""
     cutoff = (datetime.now() - timedelta(days=days_back)).strftime("%Y-%m-%d")
-
-    rows = conn.execute("""
-        SELECT created_at, correct
-        FROM calibration_log
-        WHERE market = ? AND created_at >= ?
-        ORDER BY created_at ASC
-    """, (market, cutoff)).fetchall()
-    conn.close()
-
-    if not rows:
-        return []
-
-    # Calculate rolling accuracy
+    rows = [r for r in get_canonical_calibration_rows()
+            if r["market"] == market and r["created_at"] >= cutoff]
+    rows.sort(key=lambda r: (r["created_at"], r["id"]))
     results = []
-    for i in range(len(rows)):
+    for i, r in enumerate(rows):
         start = max(0, i - window + 1)
-        window_data = rows[start:i+1]
+        window_data = rows[start:i + 1]
         total = len(window_data)
-        correct = sum(1 for r in window_data if r["correct"])
-        accuracy = round(100.0 * correct / total, 1) if total > 0 else 0
+        correct = sum(int(x["correct"]) for x in window_data if x["correct"] is not None)
         results.append({
-            "date": rows[i]["created_at"],
-            "accuracy": accuracy,
+            "date": r["created_at"],
+            "accuracy": round(100.0 * correct / total, 1) if total else 0,
             "total": total,
-            "correct": correct
+            "correct": correct,
         })
-
     return results
 
 

@@ -199,49 +199,71 @@ def _fixture_key(match_id, url) -> str:
 
 
 def _build_index() -> dict:
-    """key -> market -> list of scored predictions (deduplicated by fixture)."""
+    """key -> market -> list of scored predictions (deduplicated by
+    fixture + selection)."""
     try:
-        from database import get_db
-        conn = get_db()
-        rows = conn.execute(
-            "SELECT c.league AS cleague, m.league AS mleague, c.market AS market, "
-            "c.our_prediction AS pick, c.correct AS correct, c.created_at AS created_at, "
-            "c.match_id AS match_id, m.forebet_url AS url "
-            "FROM calibration_log c LEFT JOIN matches m ON m.id = c.match_id "
-            "WHERE c.correct IS NOT NULL"
-        ).fetchall()
-        conn.close()
+        from database import get_canonical_calibration_rows
+        from database import get_canonical_outcome_observations
+        rows = get_canonical_calibration_rows()
+        obs = get_canonical_outcome_observations()
     except Exception:
-        rows = []
+        rows, obs = [], []
 
     groups: dict[str, dict[str, list]] = {}
     seen = set()
-    for r in rows:
-        market = r["market"] or "?"
-        base = selection_base(market, r["pick"] or "")
+
+    def _add(match_id, market, pick, correct, created_at, leagues) -> None:
+        base = selection_base(market, pick)
         if base is None:
-            continue
-        fixture = (fixture_key, market) if (fixture_key := _fixture_key(r["match_id"], r["url"])) else None
-        if fixture in seen:
-            continue
-        seen.add(fixture)
+            return
+        fixture = _fixture_key(match_id, None)
+        key = (fixture, market, pick)
+        if key in seen:
+            return
+        seen.add(key)
         record = {
             "n": 1,
-            "hits": 1 if r["correct"] else 0,
+            "hits": 1 if correct else 0,
             "base": base,
-            "created_at": str(r["created_at"] or "")[:10],
-            "pick": r["pick"] or "",
+            "created_at": str(created_at or "")[:10],
+            "pick": pick,
         }
         # One prediction may carry two labels for the same competition (the
-        # calibration row and its joined match row).  Index it once per key so
-        # an exact league never gets its own pick counted twice.
+        # calibration row and its joined match row).  Index it once per key
+        # so an exact league never gets its own pick counted twice.
         keys = []
-        for label in (r["cleague"], r["mleague"]):
-            for key in league_aliases(label):
-                if key not in keys:
-                    keys.append(key)
-        for key in keys:
-            groups.setdefault(key, {}).setdefault(market, []).append(record)
+        for label in leagues:
+            for k in league_aliases(label):
+                if k not in keys:
+                    keys.append(k)
+        for k in keys:
+            groups.setdefault(k, {}).setdefault(market, []).append(record)
+
+    # Canonical rows: one per resolved match (the current primary pick).
+    for r in rows:
+        if r["correct"] is None:
+            continue
+        _add(r["match_id"], r["market"], r["our_prediction"],
+             int(r["correct"]), r["created_at"],
+             [r["league"], r["m_league"]])
+
+    # Canonical observations: reconstruct both sides of each O/U line
+    # (Over / Under) and both BTTS outcomes (Yes / No) from the
+    # collapsed observation.
+    for o in obs:
+        leagues = [o["league"], o["m_league"]]
+        if o["market"] == "O/U":
+            L = o["line"]
+            _add(o["match_id"], "O/U", f"Over {L}", int(o["y_over"]),
+                 o["created_at"], leagues)
+            _add(o["match_id"], "O/U", f"Under {L}", 1 - int(o["y_over"]),
+                 o["created_at"], leagues)
+        else:
+            _add(o["match_id"], "BTTS", "Yes", int(o["y_yes"]),
+                 o["created_at"], leagues)
+            _add(o["match_id"], "BTTS", "No", 1 - int(o["y_yes"]),
+                 o["created_at"], leagues)
+
     return groups
 
 

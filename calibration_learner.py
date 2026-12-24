@@ -104,26 +104,13 @@ def analyze_calibration(min_samples: int = MIN_BIAS_SAMPLES, days_back: int = 36
     live predictions. The application side uses the same MIN_BIAS_SAMPLES
     threshold, so storage and application cannot drift apart.
     """
-    conn = get_db()
     cutoff = (datetime.now() - timedelta(days=days_back)).strftime("%Y-%m-%d")
 
-    rows = conn.execute("""
-        SELECT m.id, m.league, c.market, c.our_prediction,
-               m.actual_home_goals, m.actual_away_goals,
-               c.confidence, c.correct, c.model_prob,
-               m.poisson_prob_home, m.poisson_prob_draw, m.poisson_prob_away,
-               m.ml_prob_home, m.ml_prob_draw, m.ml_prob_away,
-               m.forebet_prob_home, m.forebet_prob_draw, m.forebet_prob_away,
-               m.odds_over25, m.odds_under25,
-               m.reviewed_at
-        FROM calibration_log c
-        JOIN matches m ON m.id = c.match_id
-        WHERE m.reviewed = 1
-          AND m.actual_home_goals IS NOT NULL
-          AND (m.reviewed_at IS NULL OR m.reviewed_at >= ?)
-        ORDER BY m.reviewed_at
-    """, (cutoff,)).fetchall()
-    conn.close()
+    # Canonical rows: one per resolved match (the current primary pick),
+    # deduped of repeated-run duplicates and candidate picks.
+    from database import get_canonical_calibration_rows
+    rows = [r for r in get_canonical_calibration_rows()
+            if r.get("reviewed_at") is None or r["reviewed_at"] >= cutoff]
 
     if not rows:
         print("[calibrate] No reviewed matches to analyze.")
@@ -466,122 +453,104 @@ def retrain_from_results(force: bool = False):
     """Retrain calibration using isotonic regression on historical results.
 
     This function:
-    1. Fetches all historical predictions with results
-    2. For each market (1X2, O/U, BTTS, DNB, DC), fits a picked-side isotonic
-       regression (legacy single curve)
-    3. Fits PER-OUTCOME maps — one curve per outcome, trained on every match,
-       not only picked-side rows:
-         - 1X2: Home / Draw / Away, from matches.poisson_prob_* (the final
-           stated 1X2 probabilities stored per fixture)
-         - O/U: one Over curve per line (1.5/2.5/3.5), reconstructed from
-           calibration_log pick-side rows as (P(Over), 1{over})
-         - BTTS: one Yes curve (No is its complement)
-       The single-curve approach collapsed 1X2 to ~0.33 because it pooled
-       outcomes with different base rates; per-outcome maps keep the relative
-       ordering and are renormalized at apply time.
-    4. Saves calibration parameters to calibration_params.json
+    1. Fits per-outcome maps — one curve per outcome, trained on every
+       resolved match (not only picked-side rows):
+         - 1X2: Home / Draw / Away, from matches.poisson_prob_* (the
+           final stated probabilities stored per fixture)
+         - O/U: one Over curve per line (1.5/2.5/3.5), from canonical
+           calibration observations (Over and Under collapse onto
+           the Over side)
+    2. Fits the DNB market map from the stored 1X2 probabilities
+       (DNB is the 1X2 distribution conditioned on a non-draw).
+    3. Saves calibration parameters to calibration_params.json
+
+    BTTS and DC deliberately get no map: measured on clean canonical
+    rows they neither beat their base rates out-of-sample nor
+    survive refitting on already-mapped outputs.
 
     Returns True if retrained successfully.
     """
-    from sklearn.isotonic import IsotonicRegression
-    import json
-
     print("[calibrate] Starting isotonic regression retraining...")
 
-    # Get calibration data for each market
-    markets = ["1X2", "O/U", "BTTS", "DNB", "DC"]
-    calibration_data = {}
-
-    for market in markets:
-        conn = get_db()
-        rows = conn.execute("""
-            SELECT model_prob, odds, correct
-            FROM calibration_log
-            WHERE market = ? AND correct IS NOT NULL
-            ORDER BY created_at ASC
-        """, (market,)).fetchall()
-        conn.close()
-
-        if len(rows) < 200:  # Need sufficient samples for reliable isotonic regression
-            print(f"  [SKIP] {market}: insufficient data ({len(rows)} samples)")
-            continue
-
-        # Use model_prob when available, fall back to implied probability from odds
-        X_list = []
-        y_list = []
-        for r in rows:
-            if r["model_prob"] is not None:
-                X_list.append(r["model_prob"])
-            elif r["odds"] is not None and r["odds"] > 1.0:
-                X_list.append(1.0 / r["odds"])
-            else:
-                continue  # Skip rows with neither model_prob nor odds
-            y_list.append(r["correct"])
-
-        if len(X_list) < 10:
-            print(f"  [SKIP] {market}: insufficient usable data ({len(X_list)} samples with prob/odds)")
-            continue
-
-        X = np.array(X_list)
-        y = np.array(y_list)
-
-        # Fit isotonic regression
-        try:
-            ir = IsotonicRegression(increasing='auto', out_of_bounds='clip')
-            ir.fit(X, y)
-
-            # Store ONLY fitted parameters (thresholds + mapped values), not raw data
-            calibration_data[market] = {
-                "X_thresholds": ir.X_thresholds_.tolist(),
-                "y_thresholds": ir.y_thresholds_.tolist(),
-                "n_samples": len(X_list),
-            }
-
-            # Calculate accuracy improvement
-            raw_accuracy = np.mean(y)
-            calibrated_predictions = ir.predict(X)
-            calibrated_accuracy = np.mean((calibrated_predictions > 0.5) == y)
-
-            print(f"  [OK] {market}: {len(X_list)} samples, "
-                  f"raw acc: {raw_accuracy:.1%}, calibrated acc: {calibrated_accuracy:.1%}")
-
-        except Exception as e:
-            print(f"  [ERR] {market}: {e}")
-            continue
-
-    # ── Per-outcome maps ──
     outcome_data = _fit_outcome_maps()
+    dnb_map = fit_dnb_market_map()
 
-    if not calibration_data and not outcome_data:
+    if not outcome_data and not dnb_map:
         print("[calibrate] No markets with sufficient data for retraining")
         return False
 
-    # Save calibration parameters (legacy per-market + per-outcome)
-    params_path = BASE / "calibration_params.json"
-    # Preserve any existing outcome maps if this fit produced none
-    if outcome_data or not params_path.exists():
-        outcomes_to_save = outcome_data
-    else:
-        try:
-            outcomes_to_save = json.loads(params_path.read_text()).get("outcomes", {})
-        except Exception:
-            outcomes_to_save = {}
     params = {
         "last_retrained": datetime.now().isoformat(),
-        "markets": calibration_data,
-        "outcomes": outcomes_to_save,
+        "markets": {"DNB": dnb_map} if dnb_map else {},
+        "outcomes": outcome_data,
     }
 
+    params_path = BASE / "calibration_params.json"
     with open(params_path, 'w') as f:
         json.dump(params, f, indent=2)
     _PARAMS_CACHE.clear()
     _PARAMS_CACHE.update({"mtime": None, "outcomes": {}})
 
     print(f"[calibrate] Saved calibration parameters to {params_path}")
-    print(f"[calibrate] Retrained {len(calibration_data)} markets, "
-          f"{sum(len(v) for v in outcomes_to_save.values())} outcome maps")
+    n_outcome_curves = sum(len(v) for v in outcome_data.values())
+    print(f"[calibrate] Refitted {len(outcome_data)} outcome maps, "
+          f"{n_outcome_curves} outcome curves"
+          + (f", DNB map (n={dnb_map['n_samples']})" if dnb_map else ""))
 
     return True
+
+
+def fit_dnb_market_map(days_back: int = 730) -> Optional[dict]:
+    """Fit the DNB isotonic map from stored 1X2 probabilities.
+
+    DNB is derived from the 1X2 distribution conditioned on a
+    non-draw: Home's DNB probability is p_home / (p_home + p_draw)
+    and is 1 when Home wins; Away's is p_away / (p_away + p_draw).
+    Draws are pushes and are excluded.
+    """
+    cutoff = (datetime.now() - timedelta(days=days_back)).strftime("%Y-%m-%d")
+    conn = get_db()
+    rows = conn.execute("""
+        SELECT poisson_prob_home, poisson_prob_draw, poisson_prob_away,
+               actual_home_goals, actual_away_goals
+        FROM matches
+        WHERE reviewed = 1
+          AND actual_home_goals IS NOT NULL
+          AND actual_away_goals IS NOT NULL
+          AND poisson_prob_home IS NOT NULL
+          AND poisson_prob_draw IS NOT NULL
+          AND poisson_prob_away IS NOT NULL
+          AND (reviewed_at IS NULL OR reviewed_at >= ?)
+    """, (cutoff,)).fetchall()
+    conn.close()
+
+    X, y = [], []
+    for r in rows:
+        h, d, a = (r["poisson_prob_home"], r["poisson_prob_draw"],
+                   r["poisson_prob_away"])
+        total = h + d + a
+        if not total:
+            continue
+        h, d, a = h / total, d / total, a / total
+        hg, ag = r["actual_home_goals"], r["actual_away_goals"]
+        if hg == ag:
+            continue  # DNB draws are pushes
+        if h + d > 0:
+            X.append(h / (h + d))
+            y.append(1 if hg > ag else 0)
+        if a + d > 0:
+            X.append(a / (a + d))
+            y.append(1 if ag > hg else 0)
+
+    if len(X) < 200:
+        print(f"  [SKIP] DNB map: insufficient data ({len(X)} samples)")
+        return None
+    m = _fit_isotonic_map(X, y, min_n=200)
+    if m is None:
+        print(f"  [SKIP] DNB map: isotonic fit failed")
+        return None
+    print(f"  [OK] DNB map: n={m['n_samples']}")
+    return m
 
 
 def _fit_isotonic_map(X, y, min_n: int = 200, min_pos: int = 50, min_neg: int = 50):
@@ -611,12 +580,14 @@ def _fit_outcome_maps(days_back: int = 730) -> dict:
 
     1X2 uses the final stated probabilities stored per match
     (matches.poisson_prob_home/draw/away — despite the column name these hold
-    the blended ex-ante probabilities predict.py saves). O/U and BTTS are
-    reconstructed from calibration_log pick-side rows into (P(outcome),
-    1{outcome}) pairs, so both sides of each market contribute.
+    the blended ex-ante probabilities predict.py saves). O/U is
+    reconstructed from canonical calibration observations into
+    (P(Over), 1{Over}) pairs per line, so both sides of each line
+    contribute. BTTS has no outcome map: its measured rate is at its
+    base rate and a map made it worse out-of-sample.
     """
     cutoff = (datetime.now() - timedelta(days=days_back)).strftime("%Y-%m-%d")
-    outcomes: dict = {"1X2": {}, "O/U": {}, "BTTS": {}}
+    outcomes: dict = {"1X2": {}, "O/U": {}}
 
     # ── 1X2: full stated distribution per match ──
     conn = get_db()
@@ -655,40 +626,20 @@ def _fit_outcome_maps(days_back: int = 730) -> dict:
     else:
         print("  [SKIP] 1X2 outcomes: no stored stated probabilities")
 
-    # ── O/U: per-line Over curves from pick-side rows ──
-    conn = get_db()
-    ou_rows = conn.execute("""
-        SELECT our_prediction, model_prob, correct
-        FROM calibration_log
-        WHERE market = 'O/U' AND correct IS NOT NULL AND model_prob IS NOT NULL
-    """).fetchall()
-    conn.close()
-
+    # ── O/U: per-line Over curves from canonical observations ──
+    # One observation per (match, line): Over and Under collapse onto
+    # the Over side (p_over / y_over), duplicates collapse to the
+    # earliest row.
+    from database import get_canonical_outcome_observations
+    obs = get_canonical_outcome_observations()
     line_pairs: dict = {}  # "Over 2.5" -> ([p_over...], [y_over...])
-    for r in ou_rows:
-        pred = r["our_prediction"] or ""
-        mp = r["model_prob"]
-        if not pred or mp is None or mp <= 0 or mp >= 1:
+    for o in obs:
+        if o["market"] != "O/U":
             continue
-        m_thresh = re.search(r"(\d+\.?\d*)", pred)
-        if not m_thresh:
-            continue
-        try:
-            thresh = float(m_thresh.group(1))
-        except ValueError:
-            continue
-        if thresh not in (1.5, 2.5, 3.5):
-            continue
-        key = f"Over {thresh}"
-        if pred.startswith("Over"):
-            p_over, y_over = mp, int(r["correct"])
-        elif pred.startswith("Under"):
-            p_over, y_over = 1.0 - mp, 1 - int(r["correct"])
-        else:
-            continue
+        key = f"Over {o['line']}"
         pair = line_pairs.setdefault(key, ([], []))
-        pair[0].append(p_over)
-        pair[1].append(y_over)
+        pair[0].append(o["p_over"])
+        pair[1].append(o["y_over"])
 
     for key, (Xs, ys) in sorted(line_pairs.items()):
         m = _fit_isotonic_map(Xs, ys, min_n=200)
@@ -697,34 +648,6 @@ def _fit_outcome_maps(days_back: int = 730) -> dict:
             print(f"  [OK] O/U {key}: n={m['n_samples']}")
         else:
             print(f"  [SKIP] O/U {key}: insufficient data ({len(Xs)})")
-
-    # ── BTTS: one Yes curve (No is the complement) ──
-    conn = get_db()
-    btts_rows = conn.execute("""
-        SELECT our_prediction, model_prob, correct
-        FROM calibration_log
-        WHERE market = 'BTTS' AND correct IS NOT NULL AND model_prob IS NOT NULL
-    """).fetchall()
-    conn.close()
-
-    Xs, ys = [], []
-    for r in btts_rows:
-        pred = r["our_prediction"] or ""
-        mp = r["model_prob"]
-        if mp is None or mp <= 0 or mp >= 1:
-            continue
-        if pred == "Yes":
-            Xs.append(mp)
-            ys.append(int(r["correct"]))
-        elif pred == "No":
-            Xs.append(1.0 - mp)
-            ys.append(1 - int(r["correct"]))
-    m = _fit_isotonic_map(Xs, ys, min_n=200)
-    if m:
-        outcomes["BTTS"]["Yes"] = m
-        print(f"  [OK] BTTS Yes: n={m['n_samples']}")
-    else:
-        print(f"  [SKIP] BTTS Yes: insufficient data ({len(Xs)})")
 
     # Drop empty market sections
     return {k: v for k, v in outcomes.items() if v}
@@ -857,13 +780,12 @@ def _apply_isotonic_map(prob: float, map_data: dict) -> float:
 def apply_outcome_calibration(market: str, probs: dict) -> dict:
     """Calibrate each outcome with its own isotonic map.
 
-    market: "1X2" | "O/U" | "BTTS"
+    market: "1X2" | "O/U"
     probs:
       1X2  — {"Home win": p, "Draw": p, "Away win": p}
       O/U  — {"Over 1.5": p, "Under 1.5": p} (line inferred from key; bare
              "Over"/"Under" means the 2.5 line). Only the Over side carries a
              map; Under is its complement.
-      BTTS — {"Yes": p, "No": p}; Yes carries the map, No is its complement.
 
     Returns a new dict with calibrated probabilities renormalised to sum to 1.
     Missing maps leave the input untouched. Callers should fall back to the
@@ -910,15 +832,6 @@ def apply_outcome_calibration(market: str, probs: dict) -> dict:
             out[under_key] = 1.0 - p_over
         return out
 
-    if market == "BTTS":
-        p_yes_raw = probs.get("Yes")
-        m = maps.get("Yes")
-        out = dict(probs)
-        if m and p_yes_raw is not None and 0 < p_yes_raw < 1:
-            out["Yes"] = _apply_isotonic_map(p_yes_raw, m)
-            out["No"] = 1.0 - out["Yes"]
-        return out
-
     return dict(probs)
 
 
@@ -963,23 +876,17 @@ def reliability_curve(probabilities: np.ndarray, actuals: np.ndarray,
 
 def calibration_report(min_samples: int = 10, verbose: bool = True):
     """Generate a comprehensive calibration quality report."""
-    conn = get_db()
-    rows = conn.execute("""
-        SELECT c.market, c.our_prediction, c.correct, c.model_prob,
-               m.league, m.poisson_prob_home, m.poisson_prob_draw, m.poisson_prob_away
-        FROM calibration_log c
-        JOIN matches m ON m.id = c.match_id
-        WHERE c.correct IS NOT NULL
-          AND m.poisson_prob_home IS NOT NULL
-    """).fetchall()
-    conn.close()
+    from database import get_canonical_calibration_rows
+    rows = [r for r in get_canonical_calibration_rows()
+            if r["correct"] is not None
+            and r.get("poisson_prob_home") is not None]
 
     if not rows:
         print("[calibrate] No data for calibration report")
         return {}
 
     report = {}
-    for market in ("1X2", "O/U", "BTTS"):
+    for market in ("1X2", "O/U"):
         market_rows = [r for r in rows if r["market"] == market]
         if len(market_rows) < min_samples:
             continue

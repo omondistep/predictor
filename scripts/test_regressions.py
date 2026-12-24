@@ -735,6 +735,259 @@ class TestCalibrationLogPlumbing(unittest.TestCase):
         self.assertAlmostEqual(row["model_prob"], 0.58)
 
 
+class TestCanonicalCalibrationRows(unittest.TestCase):
+    """Canonical row/observation selection from polluted calibration_log.
+
+    Repeated prediction runs and ``store_market_results`` candidate rows
+    used to pile up duplicates. The canonical helpers must return one
+    row per match (the current primary pick) and one observation per
+    (match, market, line).
+    """
+
+    def setUp(self):
+        import database
+        self.db = database
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig = database.DB_PATH
+        database.DB_PATH = Path(self._tmp.name) / "history.db"
+        database.init_db()
+
+    def tearDown(self):
+        self.db.DB_PATH = self._orig
+        self._tmp.cleanup()
+
+    def _match(self, **kw):
+        fields = {
+            "forebet_url": "https://x.test/match-1",
+            "home_team": "Alpha", "away_team": "Beta",
+            "league": "Testland League", "match_date": "22/12/2026",
+            "match_time": "12:00", "our_prediction": "Home win",
+            "our_confidence": "Medium", "our_market": "1X2",
+            "our_probability": 0.62, "method_used": "test",
+        }
+        fields.update(kw)
+        conn = self.db.get_db()
+        cur = conn.execute(
+            "INSERT INTO matches (%s) VALUES (%s)" % (
+                ", ".join(fields), ", ".join("?" for _ in fields)),
+            tuple(fields.values()))
+        conn.commit()
+        mid = cur.lastrowid
+        conn.close()
+        return mid
+
+    def _cal(self, match_id, market, pred, conf, mp, correct, created_at):
+        conn = self.db.get_db()
+        conn.execute("""
+            INSERT INTO calibration_log
+                (league, match_id, our_prediction, actual_result, correct,
+                 confidence, method_used, market, stake, odds, model_prob,
+                 created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, ("Testland League", match_id, pred, None, correct, conf,
+              "test", market, 0, None, mp, created_at))
+        conn.commit()
+        conn.close()
+
+    def test_canonical_row_and_observation_dedupe(self):
+        mid = self._match(our_market="1X2", our_prediction="Home win",
+                          our_confidence="High", our_probability=0.6)
+        conn = self.db.get_db()
+        conn.execute(
+            "UPDATE matches SET actual_home_goals = 2, actual_away_goals = 1, "
+            "reviewed = 1 WHERE id = ?", (mid,))
+        conn.commit()
+        conn.close()
+        # Two rows for the primary pick (repeated run), same created_at:
+        # the one with a model_prob must win.
+        self._cal(mid, "1X2", "Home win", "High", None, 1, "2026-01-01 00:00:00")
+        self._cal(mid, "1X2", "Home win", "High", 0.60, 1, "2026-01-01 00:00:00")
+        # Candidate rows: Over/Under collapse onto line 2.5; BTTS Yes.
+        self._cal(mid, "O/U", "Over 2.5", "Medium", 0.70, 1, "2026-01-01 00:00:00")
+        self._cal(mid, "O/U", "Under 2.5", "Medium", 0.30, 0, "2026-01-01 00:00:01")
+        self._cal(mid, "BTTS", "Yes", "Medium", 0.40, 1, "2026-01-01 00:00:00")
+
+        canon = self.db.get_canonical_calibration_rows()
+        self.assertEqual(len(canon), 1)
+        r = canon[0]
+        self.assertEqual(r["market"], "1X2")
+        self.assertEqual(r["our_prediction"], "Home win")
+        self.assertAlmostEqual(r["model_prob"], 0.60)
+
+        obs = self.db.get_canonical_outcome_observations()
+        by_key = {(o["market"], o["line"]): o for o in obs}
+        self.assertEqual(set(by_key), {("O/U", 2.5), ("BTTS", "Yes")})
+        ou = by_key[("O/U", 2.5)]
+        self.assertAlmostEqual(ou["p_over"], 0.70)
+        self.assertEqual(ou["y_over"], 1)
+        btts = by_key[("BTTS", "Yes")]
+        self.assertAlmostEqual(btts["p_yes"], 0.40)
+        self.assertEqual(btts["y_yes"], 1)
+
+    def test_store_market_results_dedupes(self):
+        mid = self._match()
+        picks = [
+            {"market": "O/U", "pick": "Over 2.5", "confidence": "Medium",
+             "model_prob": 0.7},
+            {"market": "O/U", "pick": "Over 2.5", "confidence": "Medium",
+             "model_prob": 0.7},
+            {"market": "O/U", "pick": "Under 2.5", "confidence": "Medium",
+             "model_prob": 0.3},
+        ]
+        self.db.store_market_results(mid, picks, 1, 0, "Under 2.5", None)
+        conn = self.db.get_db()
+        rows = conn.execute(
+            "SELECT market, our_prediction FROM calibration_log "
+            "WHERE match_id = ? ORDER BY id", (mid,)).fetchall()
+        conn.close()
+        self.assertEqual([(r["market"], r["our_prediction"]) for r in rows],
+                         [("O/U", "Over 2.5"), ("O/U", "Under 2.5")])
+        # A second pass must not add duplicates.
+        self.db.store_market_results(mid, picks, 1, 0, "Under 2.5", None)
+        conn = self.db.get_db()
+        n = conn.execute(
+            "SELECT COUNT(*) as n FROM calibration_log WHERE match_id = ?",
+            (mid,)).fetchone()["n"]
+        conn.close()
+        self.assertEqual(n, 2)
+
+    def test_store_market_results_skips_primary_pick(self):
+        mid = self._match(our_market="1X2", our_prediction="Home win",
+                          our_confidence="High")
+        picks = [{"market": "1X2", "pick": "Home win",
+                  "confidence": "High", "model_prob": 0.6}]
+        self.db.store_market_results(mid, picks, 1, 0, "Home win", None)
+        conn = self.db.get_db()
+        n = conn.execute(
+            "SELECT COUNT(*) as n FROM calibration_log WHERE match_id = ?",
+            (mid,)).fetchone()["n"]
+        conn.close()
+        self.assertEqual(n, 0)
+
+    def test_update_result_is_idempotent(self):
+        mid = self._match(our_market="1X2", our_prediction="Home win",
+                          our_confidence="High", our_probability=0.6)
+        from unittest import mock
+        for _ in range(2):
+            with mock.patch.object(
+                    self.db, "_update_league_stats"), \
+                 mock.patch.object(
+                    self.db, "_update_component_accuracy"):
+                self.db.update_result(mid, 2, 1)
+        conn = self.db.get_db()
+        n = conn.execute(
+            "SELECT COUNT(*) as n FROM calibration_log WHERE match_id = ?",
+            (mid,)).fetchone()["n"]
+        conn.close()
+        self.assertEqual(n, 1)
+
+
+class TestCalibrationParamsClean(unittest.TestCase):
+    """calibration_params.json must not carry the dropped maps.
+
+    BTTS and DC maps were measured worse on clean canonical rows, and the
+    legacy per-market single-curve maps for 1X2/O/U were superseded by
+    the per-outcome/per-line maps. Only the DNB map (refit cleanly from
+    stored 1X2 probabilities) and the outcome maps remain.
+    """
+
+    def test_params_content(self):
+        import json
+        with open(Path(ROOT) / "calibration_params.json") as f:
+            p = json.load(f)
+        self.assertEqual(set(p["markets"].keys()), {"DNB"})
+        self.assertEqual(set(p["outcomes"].keys()), {"1X2", "O/U"})
+        self.assertEqual(set(p["outcomes"]["O/U"].keys()),
+                         {"Over 1.5", "Over 2.5", "Over 3.5"})
+        for v in list(p["outcomes"]["1X2"].values()) + list(p["outcomes"]["O/U"].values()):
+            self.assertIn("X_thresholds", v)
+            self.assertIn("y_thresholds", v)
+            self.assertIn("n_samples", v)
+
+    def test_fit_outcome_maps_have_no_btts(self):
+        import calibration_learner as cl
+        out = cl._fit_outcome_maps()
+        self.assertNotIn("BTTS", out)
+        self.assertEqual(set(out["O/U"].keys()),
+                         {"Over 1.5", "Over 2.5", "Over 3.5"})
+
+
+class TestLeagueStatsCanonicalIndex(unittest.TestCase):
+    """league_stats._build_index is built from canonical rows and
+    canonical observations, and expands collapsed O/U / BTTS
+    observations into both sides."""
+
+    def setUp(self):
+        import database
+        self.db = database
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig = database.DB_PATH
+        database.DB_PATH = Path(self._tmp.name) / "history.db"
+        database.init_db()
+
+    def tearDown(self):
+        self.db.DB_PATH = self._orig
+        self._tmp.cleanup()
+
+    def _match(self, league, hg, ag):
+        fields = {
+            "forebet_url": f"https://x.test/match-{hg}-{ag}",
+            "home_team": "Alpha", "away_team": "Beta",
+            "league": league, "match_date": "22/12/2026",
+            "match_time": "12:00", "our_prediction": None,
+            "our_confidence": None, "our_market": None,
+            "method_used": "test",
+            "actual_home_goals": hg, "actual_away_goals": ag,
+            "reviewed": 1,
+        }
+        conn = self.db.get_db()
+        cur = conn.execute(
+            "INSERT INTO matches (%s) VALUES (%s)" % (
+                ", ".join(fields), ", ".join("?" for _ in fields)),
+            tuple(fields.values()))
+        conn.commit()
+        mid = cur.lastrowid
+        conn.close()
+        return mid
+
+    def _cal(self, match_id, market, pred, conf, mp, correct, created_at):
+        conn = self.db.get_db()
+        conn.execute("""
+            INSERT INTO calibration_log
+                (league, match_id, our_prediction, actual_result, correct,
+                 confidence, method_used, market, stake, odds, model_prob,
+                 created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, ("Test League", match_id, pred, None, correct, conf,
+              "test", market, 0, None, mp, created_at))
+        conn.commit()
+        conn.close()
+
+    def test_observations_expand_to_both_sides(self):
+        mid = self._match("Test League", 2, 1)
+        # Over 2.5 is correct (4 > 2.5), Under 2.5 is not; BTTS Yes is
+        # correct (both teams scored). A duplicate Over 2.5 row with a
+        # different probability must not add a second record.
+        self._cal(mid, "O/U", "Over 2.5", "Medium", 0.70, 1, "2026-01-01 00:00:00")
+        self._cal(mid, "O/U", "Under 2.5", "Medium", 0.30, 0, "2026-01-01 00:00:00")
+        self._cal(mid, "BTTS", "Yes", "Medium", 0.40, 1, "2026-01-01 00:00:00")
+        self._cal(mid, "O/U", "Over 2.5", "Medium", 0.90, 0, "2026-01-02 00:00:00")
+
+        import league_stats
+        g = league_stats._build_index()
+        picks = {}
+        for d in g.values():
+            for m, recs in d.items():
+                picks.setdefault(m, []).extend(r["pick"] for r in recs)
+        self.assertEqual(sorted(picks.get("O/U", [])), ["Over 2.5", "Under 2.5"])
+        self.assertEqual(sorted(picks.get("BTTS", [])), ["No", "Yes"])
+        # no duplicate Over 2.5 record
+        for d in g.values():
+            for m, recs in d.items():
+                if m == "O/U":
+                    self.assertEqual([r["pick"] for r in recs], ["Over 2.5", "Under 2.5"])
+
+
 class TestOddsStamping(unittest.TestCase):
     """``--no-stamp`` must still report odds integrity.
 
@@ -2513,6 +2766,60 @@ class TestCustomSlates(unittest.TestCase):
                           _rolling_slate_dates(now, weekend=True)),
                     weekend)
 
+    def test_today_page_parser_reads_current_markup(self):
+        """date_bah now sits on its own line inside <time>, league in ltitle."""
+        from datetime import datetime
+        from unittest.mock import patch
+        import predict
+
+        html = """
+        <div class="schema"><div class="rcnt tr_0">
+          <div class="stcn"><div class="shortagDiv tghov">
+            <img onclick="getstag(this,2568685,'Greece','Super League','football-tips-and-predictions-for-greece/super-league','')" />
+          </div></div>
+          <div class="tnms">
+            <a class="tnmscn" itemprop="url" href="/en/football/matches/paok-ae-larisa-2568685">
+              <span class="homeTeam">PAOK</span><span class="awayTeam">AE Larisa</span>
+              <time itemprop="startDate" datetime="2026-12-23"><span class="date_bah">23/12/2026 18:00</span></time></a>
+          </div>
+        </div></div>
+        """
+        resp = type("R", (), {"status_code": 200, "text": html})()
+        with patch("webfetch.fetch_with_retry", return_value=resp):
+            rows = predict._today_page_links_with_kickoff("https://x", object())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(
+            rows[0]["url"],
+            "https://www.forebet.com/en/football/matches/paok-ae-larisa-2568685")
+        self.assertEqual(rows[0]["kickoff"], datetime(2026, 12, 23, 18, 0))
+        self.assertEqual(rows[0]["league"], "Greece — Super League")
+
+    def test_rolling_fallback_uses_day_pages_before_league_pages(self):
+        from datetime import datetime
+        from unittest.mock import patch
+        import predict
+
+        written = []
+        rows = [{"url": "https://x/1",
+                 "kickoff": datetime(2026, 11, 25, 18, 0),
+                 "league": "A League"}]
+        with tempfile.TemporaryDirectory() as td:
+            leagues = Path(td) / "leagues_db.json"
+            leagues.write_text("{}")
+            with patch("webfetch.create_session", return_value=object()), \
+                 patch.object(predict, "_getrs_params", return_value=None), \
+                 patch.object(predict, "_page_links_with_kickoff",
+                              return_value=rows), \
+                 patch("forebet_scraper.scrape_league_upcoming",
+                       side_effect=AssertionError(
+                           "league pages should not be scraped")), \
+                 patch.object(predict, "_write_links_file",
+                              side_effect=lambda path, urls, meta=None:
+                              written.append((path, list(urls)))):
+                predict.fetch_weekday_links(leagues_file=str(leagues),
+                                            now=datetime(2026, 11, 25, 12, 0))
+        self.assertEqual(written, [("links/weekday.html", ["https://x/1"])])
+
     def test_rolling_slates_default_out_without_none_dirname_crash(self):
         """`pr --weekday` passes args.out=None; that used to crash on write."""
         from datetime import datetime
@@ -2525,6 +2832,8 @@ class TestCustomSlates(unittest.TestCase):
             written = []
             with patch("webfetch.create_session", return_value=object()), \
                  patch.object(predict, "_getrs_params", return_value=None), \
+                 patch.object(predict, "_page_links_with_kickoff",
+                              return_value=[]), \
                  patch.object(predict, "_write_links_file",
                               side_effect=lambda path, urls: written.append(path)):
                 predict.fetch_weekday_links(leagues_file=str(leagues),
@@ -2549,6 +2858,98 @@ class TestCustomSlates(unittest.TestCase):
             stale, why = _slate_needs_refresh(str(p), "weekend")
             self.assertTrue(stale)
             self.assertIn("h old", why)
+
+    def test_recent_rating_thresholds(self):
+        """Hot/warm/cold share one rule between the card view and --hot."""
+        from predict import _recent_rating
+        self.assertEqual(_recent_rating({"n": 4, "edge_pts": 20.0}), "unknown")
+        self.assertEqual(_recent_rating({"n": 5, "edge_pts": 5.0}), "hot")
+        self.assertEqual(_recent_rating({"n": 50, "edge_pts": 4.9}), "warm")
+        self.assertEqual(_recent_rating({"n": 50, "edge_pts": -2.0}), "warm")
+        self.assertEqual(_recent_rating({"n": 50, "edge_pts": -2.1}), "cold")
+
+    def test_hot_league_filter_keeps_form_or_proven_record(self):
+        from unittest.mock import patch
+        import league_stats
+        import predict
+        rows = [
+            {"url": "hot", "league": "A League"},
+            {"url": "warm", "league": "B League"},
+            {"url": "cold", "league": "C League"},
+            {"url": "thin-proven", "league": "D League"},
+            {"url": "thin-weak", "league": "E League"},
+            {"url": "unknown", "league": "F League"},
+        ]
+        recent = {
+            "A League": {"n": 30, "edge_pts": 8.0},
+            "B League": {"n": 30, "edge_pts": 0.0},
+            "C League": {"n": 30, "edge_pts": -9.0},
+            "D League": {"n": 3, "edge_pts": 40.0},   # too thin to rate
+            "E League": {"n": 3, "edge_pts": -40.0},  # too thin to rate
+        }
+        long_run = {
+            "A League": {"n": 30, "edge_pts": 8.0},
+            "B League": {"n": 30, "edge_pts": 0.0},
+            "C League": {"n": 30, "edge_pts": 20.0},  # cold recently → still out
+            "D League": {"n": 50, "edge_pts": 15.0},  # score 65 → in
+            "E League": {"n": 50, "edge_pts": -5.0},
+        }
+        empty = {"n": 0, "edge_pts": 0.0}
+
+        def fake_stat(label, days=None):
+            return (recent if days else long_run).get(label, empty)
+
+        with patch.object(league_stats, "league_stat", side_effect=fake_stat):
+            kept = predict._filter_hot_leagues(rows)
+        self.assertEqual([r["url"] for r in kept],
+                         ["hot", "warm", "thin-proven"])
+
+    def test_hot_slates_keep_the_filter_on_refresh(self):
+        """`--hot` writes its own file and the header preserves hot=1."""
+        from datetime import datetime
+        from unittest.mock import patch
+        import predict
+
+        written = []
+
+        def fake_write(path, urls, meta=None):
+            written.append((path, list(urls), meta or {}))
+
+        rows = [{"url": "https://x/hot", "league": "A League"},
+                {"url": "https://x/cold", "league": "B League"}]
+        recent = {"A League": {"n": 30, "edge_pts": 8.0},
+                  "B League": {"n": 30, "edge_pts": -9.0}}
+        long_run = {"A League": {"n": 30, "edge_pts": 8.0},
+                    "B League": {"n": 30, "edge_pts": 20.0}}
+
+        def fake_stat(label, days=None):
+            return (recent if days else long_run).get(label,
+                                                     {"n": 0, "edge_pts": 0.0})
+
+        with tempfile.TemporaryDirectory() as td:
+            leagues = Path(td) / "leagues_db.json"
+            leagues.write_text("{}")
+            with patch("webfetch.create_session", return_value=object()), \
+                 patch.object(predict, "_getrs_params",
+                              return_value={"tzs": "0", "tze": "0"}), \
+                 patch.object(predict, "_fetch_getrs_matches",
+                              return_value=(rows, None, {})), \
+                 patch.object(predict, "_today_page_links_with_kickoff",
+                              return_value=[]), \
+                 patch("league_stats.league_stat", side_effect=fake_stat), \
+                 patch.object(predict, "_write_links_file", side_effect=fake_write):
+                predict.fetch_today_links(leagues_file=str(leagues),
+                                          now=datetime(2026, 11, 26),
+                                          hot_leagues=True)
+                predict.fetch_weekend_links(leagues_file=str(leagues),
+                                            now=datetime(2026, 11, 26),
+                                            hot_leagues=True)
+
+        self.assertEqual([w[0] for w in written],
+                         ["links/hot_1d.html", "links/hot_weekend.html"])
+        self.assertEqual(written[0][1], ["https://x/hot"])
+        self.assertEqual(written[0][2], {"days": 1, "hot": 1})
+        self.assertEqual(written[1][2], {"hot": 1})
 
 
 class TestCalibrationGuardrails(unittest.TestCase):
@@ -3318,6 +3719,265 @@ class TestLeagueWeighting(unittest.TestCase):
         self.assertAlmostEqual(rep["weak league"]["base_weight"], 2.0)
         self.assertAlmostEqual(rep["weak league"]["adjusted_weight"], 1.4)
         self.assertEqual(rep[None]["grade"], "none")
+
+
+class TestSynthesisPriceIntegrity(unittest.TestCase):
+    """Synthesis must use Forebet's own percentages and only guard-valid prices."""
+
+    def _ctx(self, **kw):
+        import synthesis
+        return synthesis.MatchContext(**kw)
+
+    def test_forebet_direction_uses_percentages_when_odds_missing(self):
+        import synthesis
+        ctx = self._ctx(fb_home_pct=55, fb_draw_pct=25, fb_away_pct=20)
+        self.assertAlmostEqual(synthesis._forebet_dir(ctx), (20 - 55) / 100.0)
+
+    def test_forebet_direction_ignores_rejected_odds(self):
+        import synthesis
+        # Duplicate prices would have implied a home favourite; Forebet pct
+        # says away is favourite. The percentage must win.
+        ctx = self._ctx(fb_home_pct=20, fb_draw_pct=25, fb_away_pct=55,
+                        odds_home=1.75, odds_draw=1.75, odds_away=3.30)
+        d = synthesis._forebet_dir(ctx)
+        self.assertAlmostEqual(d, (55 - 20) / 100.0)
+        self.assertGreater(d, 0)
+
+    def test_forebet_direction_falls_back_to_validated_odds(self):
+        import synthesis
+        ctx = self._ctx(odds_home=2.50, odds_draw=3.40, odds_away=3.00)
+        verdict = __import__("odds_guard").validate_1x2(2.50, 3.40, 3.00)
+        fair = verdict.devig
+        self.assertAlmostEqual(synthesis._forebet_dir(ctx), fair[2] - fair[0], places=6)
+
+    def test_forebet_direction_rejects_invalid_odds_without_percentages(self):
+        import synthesis
+        ctx = self._ctx(odds_home=1.75, odds_draw=1.75, odds_away=3.30)
+        self.assertIsNone(synthesis._forebet_dir(ctx))
+
+    def test_edge_1x2_ignores_rejected_odds_and_uses_fb_fallback(self):
+        import synthesis
+        ctx = self._ctx(p_home=0.60, p_draw=0.25, p_away=0.15,
+                        odds_home=1.75, odds_draw=1.75, odds_away=3.30,
+                        fb_home_pct=40, fb_draw_pct=30, fb_away_pct=30)
+        edge = synthesis.edge_for(ctx, "1X2", "Home win")
+        expected = 0.60 - (1.0 / synthesis._derive_odds_from_fb(40, 30, 30, "Home win"))
+        self.assertAlmostEqual(edge, expected, places=6)
+
+    def test_edge_ou_and_btts_require_valid_pairs(self):
+        import synthesis
+        bad = self._ctx(odds_over25=1.9, odds_under25=1.9,
+                        odds_btts_yes=1.9, odds_btts_no=1.9,
+                        p_over25=0.6, p_btts_yes=0.6)
+        self.assertIsNone(synthesis.edge_for(bad, "O/U", "Over 2.5"))
+        self.assertIsNone(synthesis.edge_for(bad, "BTTS", "Yes"))
+        good = self._ctx(odds_over25=1.8, odds_under25=2.0,
+                         odds_btts_yes=1.8, odds_btts_no=2.0,
+                         p_over25=0.6, p_btts_yes=0.6)
+        self.assertAlmostEqual(synthesis.edge_for(good, "O/U", "Over 2.5"), 0.6 - 1 / 1.8)
+        self.assertAlmostEqual(synthesis.edge_for(good, "BTTS", "Yes"), 0.6 - 1 / 1.8)
+
+    def test_edge_dc_requires_valid_1x2_prices(self):
+        import synthesis
+        bad = self._ctx(odds_home=1.75, odds_draw=1.75, odds_away=3.30, p_1x=0.85)
+        self.assertIsNone(synthesis.edge_for(bad, "DC", "1X"))
+        good = self._ctx(odds_home=2.0, odds_draw=3.5, odds_away=4.0, p_1x=0.85)
+        dc_odds = synthesis._dc_odds([2.0, 3.5])
+        self.assertAlmostEqual(synthesis.edge_for(good, "DC", "1X"), 0.85 - 1 / dc_odds)
+
+
+class TestEnsembleMarketAnchor(unittest.TestCase):
+    """Validated market prices anchor the 1X2 blend; invalid/missing prices do not."""
+
+    class _FakeML:
+        is_trained = True
+
+        def predict_from_row(self, d):
+            return {
+                "ml_prob_home": 0.50, "ml_prob_draw": 0.25, "ml_prob_away": 0.25,
+                "ml_prob_over": 0.50, "ml_prob_under": 0.50,
+                "ml_prob_btts_yes": 0.50,
+            }
+
+    def _predict(self, **overrides):
+        import ml_model
+        from unittest import mock
+        data = {
+            "league": "Test", "forebet_home_pct": 55, "forebet_draw_pct": 25,
+            "forebet_away_pct": 20, "forebet_over25_pct": 50,
+            "forebet_btts_yes_pct": 50,
+        }
+        data.update(overrides)
+        orig = ml_model.poisson_predict
+        ml_model.poisson_predict = lambda data, profile, use_dixon_coles=True: {
+            "prob_home": 0.45, "prob_draw": 0.25, "prob_away": 0.30,
+            "prob_over": 0.50, "prob_under": 0.50, "prob_btts": 0.50,
+            "exp_home_goals": 1.3, "exp_away_goals": 1.3,
+        }
+        try:
+            with mock.patch("database.get_ml_league_accuracy",
+                            return_value={"ml_total": 0, "use_ml": False}):
+                return ml_model.ensemble_predict(
+                    data, {}, self._FakeML(), league="default", market="1X2")
+        finally:
+            ml_model.poisson_predict = orig
+
+    def test_validated_odds_anchor_1x2(self):
+        import ml_model
+        base = self._predict()
+        anchored = self._predict(odds_home=2.0, odds_draw=3.5, odds_away=4.0)
+        self.assertAlmostEqual(base["prob_home"], 0.495, places=4)
+        self.assertIn("market=", anchored["method"])
+        verdict = __import__("odds_guard").validate_1x2(
+            2.0, 3.5, 4.0, 55, 25, 20)
+        expected = ((1 - ml_model.MARKET_ANCHOR_WEIGHT) * 0.495
+                    + ml_model.MARKET_ANCHOR_WEIGHT * verdict.devig[0])
+        self.assertAlmostEqual(anchored["prob_home"], expected, places=4)
+
+    def test_rejected_or_missing_odds_do_not_anchor(self):
+        base = self._predict()
+        rejected = self._predict(odds_home=1.75, odds_draw=1.75, odds_away=3.30)
+        self.assertNotIn("market=", rejected["method"])
+        self.assertAlmostEqual(rejected["prob_home"], base["prob_home"], places=6)
+
+    def test_valid_odds_anchor_without_forebet_percentages(self):
+        res = self._predict(forebet_home_pct=None, forebet_draw_pct=None,
+                            forebet_away_pct=None,
+                            odds_home=2.0, odds_draw=3.5, odds_away=4.0)
+        self.assertIn("market=", res["method"])
+
+
+class TestCalibrationCurve(unittest.TestCase):
+    """The ledger's calibration curve must measure the production blend.
+
+    Two defects made the old curve say the model was overconfident when it was
+    slightly underconfident: it scored a 50/50 Poisson+ML average (ignoring
+    Forebet and the market anchor) and it labelled every 0.4-0.5 pick as 0.5.
+    """
+
+    def _conn(self):
+        import sqlite3
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute("""
+            CREATE TABLE matches (
+                actual_home_goals INTEGER, actual_away_goals INTEGER,
+                poisson_prob_home REAL, poisson_prob_draw REAL,
+                poisson_prob_away REAL,
+                ml_prob_home REAL, ml_prob_draw REAL, ml_prob_away REAL,
+                forebet_home_pct REAL, forebet_draw_pct REAL,
+                forebet_away_pct REAL,
+                odds_home REAL, odds_draw REAL, odds_away REAL
+            )""")
+        return conn
+
+    def test_bucket_stated_uses_actual_mean_not_upper_bound(self):
+        import scripts.audit_reliability as A
+        conn = self._conn()
+        rows = []
+        for i in range(100):
+            hg, ag = (1, 0) if i < 50 else (0, 1)
+            rows.append((hg, ag, 0.41, 0.29, 0.30, 0.41, 0.29, 0.30,
+                         41, 29, 30, None, None, None))
+        conn.executemany(
+            "INSERT INTO matches VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        out = A.calibration(conn)
+        point = out["curve"][0]
+        self.assertEqual(point["bucket"], "0.4-0.5")
+        self.assertAlmostEqual(point["stated"], 0.41, places=2)
+        self.assertAlmostEqual(point["realised"], 0.50, places=2)
+        self.assertAlmostEqual(point["multiplier"], 0.50 / 0.41, places=2)
+        self.assertAlmostEqual(out["mean_stated"], 0.41, places=3)
+        self.assertAlmostEqual(out["global_multiplier"], 0.50 / 0.41, places=3)
+
+    def test_blend_uses_profile_weights_and_forebet(self):
+        import scripts.audit_reliability as A
+        q = A._production_1x2_blend(
+            0.50, 0.25, 0.25, 0.30, 0.30, 0.40, 20, 30, 50)
+        self.assertAlmostEqual(q[0], 0.335, places=6)
+        self.assertAlmostEqual(q[1], 0.2875, places=6)
+        self.assertAlmostEqual(q[2], 0.3775, places=6)
+
+    def test_blend_anchors_only_validated_odds(self):
+        import scripts.audit_reliability as A
+        import odds_guard
+        blend = A._production_1x2_blend(
+            0.50, 0.25, 0.25, 0.30, 0.30, 0.40, 50, 25, 25)
+        verdict = odds_guard.validate_1x2(1.8, 3.5, 4.5, 50, 25, 25)
+        self.assertTrue(verdict.ok)
+        anchored = A._production_1x2_blend(
+            0.50, 0.25, 0.25, 0.30, 0.30, 0.40, 50, 25, 25, 1.8, 3.5, 4.5)
+        for i in range(3):
+            expected = 0.6 * blend[i] + 0.4 * verdict.devig[i]
+            self.assertAlmostEqual(anchored[i], expected, places=6)
+        rejected = A._production_1x2_blend(
+            0.50, 0.25, 0.25, 0.30, 0.30, 0.40, 50, 25, 25, 1.75, 1.75, 3.30)
+        for i in range(3):
+            self.assertAlmostEqual(rejected[i], blend[i], places=6)
+
+
+class TestEnsembleOuWeighting(unittest.TestCase):
+    """O/U 2.5 profile favours the measured stronger ML head and anchors on
+    validated market prices only."""
+
+    class _FakeML:
+        is_trained = True
+
+        def predict_from_row(self, d):
+            return {
+                "ml_prob_home": 0.45, "ml_prob_draw": 0.25, "ml_prob_away": 0.30,
+                "ml_prob_over": 0.65, "ml_prob_under": 0.35,
+                "ml_prob_btts_yes": 0.50,
+            }
+
+    def _predict(self, **overrides):
+        import ml_model
+        from unittest import mock
+        data = {
+            "league": "Test", "forebet_home_pct": 45, "forebet_draw_pct": 25,
+            "forebet_away_pct": 30, "forebet_over25_pct": 60,
+            "forebet_btts_yes_pct": 50,
+        }
+        data.update(overrides)
+        orig = ml_model.poisson_predict
+        ml_model.poisson_predict = lambda data, profile, use_dixon_coles=True: {
+            "prob_home": 0.45, "prob_draw": 0.25, "prob_away": 0.30,
+            "prob_over": 0.50, "prob_under": 0.50, "prob_btts": 0.50,
+            "exp_home_goals": 1.3, "exp_away_goals": 1.3,
+        }
+        try:
+            with mock.patch("database.get_ml_league_accuracy",
+                            return_value={"ml_total": 0, "use_ml": False}):
+                return ml_model.ensemble_predict(
+                    data, {}, self._FakeML(), league="default", market="1X2")
+        finally:
+            ml_model.poisson_predict = orig
+
+    def test_ou_blend_uses_reweighted_profile(self):
+        import ml_model
+        prof = ml_model.MARKET_WEIGHT_PROFILES["O/U"]
+        self.assertGreater(prof["ml"], prof["forebet"])
+        res = self._predict()
+        # .30*0.50 + .60*0.65 + .10*0.60 = 0.60
+        self.assertAlmostEqual(res["prob_over"], 0.60, places=4)
+        self.assertAlmostEqual(res["prob_under"], 0.40, places=4)
+
+    def test_ou_anchor_uses_validated_pair(self):
+        import ml_model
+        import odds_guard
+        base = self._predict()
+        anchored = self._predict(odds_over25=1.8, odds_under25=2.0)
+        verdict = odds_guard.validate_ou(1.8, 2.0)
+        self.assertTrue(verdict.ok)
+        expected = ((1 - ml_model.OU_MARKET_ANCHOR_WEIGHT) * base["prob_over"]
+                    + ml_model.OU_MARKET_ANCHOR_WEIGHT * verdict.devig[0])
+        self.assertAlmostEqual(anchored["prob_over"], expected, places=4)
+
+    def test_ou_rejected_or_missing_odds_do_not_anchor(self):
+        base = self._predict()
+        rejected = self._predict(odds_over25=1.9, odds_under25=1.9)
+        self.assertAlmostEqual(rejected["prob_over"], base["prob_over"], places=6)
+        self.assertAlmostEqual(rejected["prob_under"], base["prob_under"], places=6)
 
 
 if __name__ == "__main__":

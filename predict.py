@@ -889,6 +889,23 @@ def _resolve_league_prefix(league: str) -> str:
     return ""
 
 
+def _recent_rating(stat: dict) -> str:
+    """Hot/warm/cold label for one base-relative league stat.
+
+    One rule, shared by the card view's League (7d) badge and the
+    ``--hot-leagues`` slate filter: hot needs at least 5 scored picks and a
+    +5pt edge over the base rates of the selections actually picked.
+    """
+    if stat.get("n", 0) < 5:
+        return "unknown"
+    edge = stat.get("edge_pts", 0.0)
+    if edge >= 5:
+        return "hot"
+    if edge >= -2:
+        return "warm"
+    return "cold"
+
+
 def _get_league_recent_performance(league: str) -> dict:
     """Recent (7d) form of one exact competition, broken down by market.
 
@@ -917,14 +934,7 @@ def _get_league_recent_performance(league: str) -> dict:
             parts.append(f"{mk} {st['pct']:.0f}%({st['correct']}/{st['n']}, "
                          f"{st['edge_pts']:+.0f}pt)")
         edge = overall["edge_pts"]
-        if overall["n"] >= 5 and edge >= 5:
-            rating = "hot"
-        elif overall["n"] >= 5 and edge >= -2:
-            rating = "warm"
-        elif overall["n"] >= 5:
-            rating = "cold"
-        else:
-            rating = "unknown"
+        rating = _recent_rating(overall)
         summary = (f"Last 7d: {overall['pct']:.0f}% ({overall['correct']}/{overall['n']}, "
                    f"{edge:+.0f}pt vs base)" + (f" | {' '.join(parts)}" if parts else ""))
         result = {"overall": {"total": overall["n"], "correct": overall["correct"],
@@ -1123,13 +1133,13 @@ def _pick_correct_for_result(market: str, pick: str, hg, ag) -> bool | None:
     return None
 
 
-# ── Past-performance calibration for derived markets ──
-# Isotonic regressions trained from historical calibration_log accuracy live in
-# calibration_params.json.  We apply them at prediction time for the derived /
-# binary markets (BTTS, DNB, DC) with two safety guards: shrinkage toward the
-# raw estimate for small training samples, and a hard cap on any single point's
-# movement (stale-params guard).  1X2 stays raw by design (its per-outcome
-# isotonic fit collapses) and O/U stays raw (documented distortion of Over).
+# ── Past-performance calibration for the DNB derived market ──
+# The DNB isotonic map (refit cleanly from stored 1X2 probabilities) lives in
+# calibration_params.json and is applied at prediction time with two safety
+# guards: shrinkage toward the raw estimate for small training samples, and a
+# hard cap on any single point's movement (stale-params guard). BTTS and DC
+# deliberately get no map (measured worse on clean canonical rows), and
+# 1X2 / O/U use the per-outcome / per-line maps from calibration_learner.
 _ISOTONIC_CACHE = {}
 
 # ── Per-league statistical experts ──────────────────────────────────────────
@@ -1464,24 +1474,34 @@ def _auto_calibrate_thresholds(force: bool = False):
     if _CALIBRATED_ONCE and not force:
         return
     try:
-        from database import get_db
-        conn = get_db()
+        from database import get_canonical_calibration_rows
+        rows_raw = get_canonical_calibration_rows()
+        total_pool = len(rows_raw)
 
         # Require minimum total pool to avoid noisy adjustments
-        total_pool = conn.execute("SELECT COUNT(*) as cnt FROM calibration_log").fetchone()["cnt"]
         if total_pool < 50:
-            conn.close()
             return
 
-        rows = conn.execute("""
-            SELECT market, confidence,
-                   COUNT(*) as total,
-                   SUM(correct) as correct,
-                   ROUND(100.0 * SUM(correct) / COUNT(*), 1) as pct
-            FROM calibration_log
-            GROUP BY market, confidence
-        """).fetchall()
-        conn.close()
+        # Group the canonical rows by (market, confidence): one scored
+        # pick per resolved match (its current primary).
+        agg = {}
+        for r in rows_raw:
+            if r["correct"] is None:
+                continue
+            k = (r["market"] or "default", r["confidence"] or "")
+            d = agg.setdefault(k, {"total": 0, "correct": 0})
+            d["total"] += 1
+            d["correct"] += int(r["correct"])
+        rows = []
+        for (market, conf), d in sorted(agg.items()):
+            if d["total"] == 0:
+                continue
+            rows.append({
+                "market": market,
+                "confidence": conf,
+                "total": d["total"],
+                "pct": round(100.0 * d["correct"] / d["total"], 1),
+            })
 
         adjusted = 0
         min_samples = 15  # Lowered from 25 — adjust sooner
@@ -2175,6 +2195,9 @@ def _apply_recent_forebet_lead(dynamic_weights, league_label: str,
                 boost = min(_RECENT_FB_MAX_BOOST, shrink)
                 cur = base.get("forebet", 0.25)
                 base["forebet"] = cur * (1.0 + boost)
+                # ensemble_predict uses the measured profile as its base weight
+                # and only honours this explicit evidence-gated boost.
+                base["_forebet_boost_factor"] = 1.0 + boost
     except Exception:
         pass
     return base or None
@@ -2228,18 +2251,6 @@ def _outcome_calibrate_ou_line(thresh: float, p_over: float):
         from calibration_learner import apply_outcome_calibration
         cal = apply_outcome_calibration("O/U", {f"Over {thresh}": p_over, f"Under {thresh}": 1.0 - p_over})
         return cal.get(f"Over {thresh}")
-    except Exception:
-        return None
-
-
-def _outcome_calibrate_btts(p_yes: float):
-    """Per-outcome BTTS calibration (Yes map; No is the complement).
-    Returns calibrated P(Yes), or None when no map exists."""
-    try:
-        from calibration_learner import apply_outcome_calibration
-        cal = apply_outcome_calibration("BTTS", {"Yes": p_yes, "No": 1.0 - p_yes})
-        got = cal.get("Yes")
-        return got if got is not None and got != p_yes else None
     except Exception:
         return None
 
@@ -5127,7 +5138,7 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
     dc_threshold = 0.72 / data_quality  # raise threshold when data is poor
 
     if p_home + p_draw > dc_threshold:
-        dc_prob = _market_calibrate("DC", (p_home + p_draw) * data_quality)
+        dc_prob = (p_home + p_draw) * data_quality
         if dc_prob > 0.92:
             dc_conf = "Near Certain"
         elif dc_prob > 0.86:
@@ -5139,7 +5150,7 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
         add("DC", "1X", dc_conf, "derived from model",
             model_prob=dc_prob)
     if p_away + p_draw > dc_threshold:
-        dc_prob = _market_calibrate("DC", (p_away + p_draw) * data_quality)
+        dc_prob = (p_away + p_draw) * data_quality
         if dc_prob > 0.92:
             dc_conf = "Near Certain"
         elif dc_prob > 0.86:
@@ -5152,7 +5163,7 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
             model_prob=dc_prob)
     # '12' only in low-draw leagues with strong separation
     if p_home + p_away > 0.86 and p_draw < 0.22:
-        dc_prob = _market_calibrate("DC", (p_home + p_away) * data_quality)
+        dc_prob = (p_home + p_away) * data_quality
         if dc_prob > 0.95:
             dc_conf = "Near Certain"
         elif dc_prob > 0.90:
@@ -5474,16 +5485,9 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
         btts_no_boost = (0.5 - _scoring_analysis["btts_rate"]) * 0.10
         p_btss = max(p_btss - btts_no_boost, 0.05)
 
-    p_btn = 1.0 - p_btss
-
-    # Per-outcome isotonic map for BTTS (Yes curve fit on all resolved picks,
-    # No is its complement). Falls back to the legacy single-curve map shrunk
-    # toward raw for small samples.
-    _p_btts_cal = _outcome_calibrate_btts(p_btss)
-    if _p_btts_cal is not None:
-        p_btss = _p_btts_cal
-    else:
-        p_btss = _market_calibrate("BTTS", p_btss)
+    # BTTS deliberately has no isotonic map: on clean canonical rows its
+    # measured Yes rate sits at its base rate, and a refit map made it
+    # worse out-of-sample (see AGENTS.md).
     p_btn = 1.0 - p_btss
 
     # ── Blend the trained BTTS head (when the ML model carries one) ──
@@ -6426,12 +6430,13 @@ def _write_html(results, all_urls, compare_forebet, high_only,
         from database import get_db as _gdb
         _conn = _gdb()
         _agg = {}
-        for _row in _conn.execute(
-                "SELECT confidence, correct FROM calibration_log "
-                "WHERE correct IS NOT NULL"):
-            _c = _row[0] or "Low"
+        from database import get_canonical_calibration_rows as _canon_rows
+        for _r in _canon_rows():
+            if _r["correct"] is None:
+                continue
+            _c = _r["confidence"] or "Low"
             _agg.setdefault(_c, [0, 0])
-            _agg[_c][0] += int(_row[1])
+            _agg[_c][0] += int(_r["correct"])
             _agg[_c][1] += 1
         _conn.close()
         CONF_HIST = {c: a[0] / a[1] for c, a in _agg.items() if a[1] >= 30}
@@ -8101,28 +8106,38 @@ def _fetch_getrs_matches(params: dict, session,
     return kept, league_map, by_league
 
 
-def _today_page_links_with_kickoff(today_page: str, session) -> list:
-    """Match URLs + kickoff hard-coded into the today page HTML.
+def _page_links_with_kickoff(page_url: str, session) -> list:
+    """Match rows (url, kickoff, league) from a server-rendered Forebet page.
 
-    The AJAX payload covers most of the slate but the page embeds a handful of
-    links the getrs.php feed misses (promoted/overnight fixtures). Each match
-    row on the page carries ``date_bah`` right after its link, so kickoff is
-    parsed without extra per-match requests. Returns list of
-    {"url", "kickoff": datetime or None}, deduplicated by URL.
+    Forebet stopped embedding the ``ltodrows(...)`` AJAX bootstrap on the
+    today page, so the server-rendered HTML is now the primary source. Each
+    match lives in a ``div.rcnt`` row: the ``a.tnmscn`` anchor carries the
+    href, a ``<time>``/``date_bah`` span carries the kickoff, and the flag's
+    ``getstag(this,<id>,'<Country>','<League>',...)`` call names the
+    competition (there is no per-league heading on the day pages).
     """
+    from webfetch import fetch_with_retry
+    from bs4 import BeautifulSoup
+
     try:
-        resp = session.get(today_page, timeout=30)
+        resp = fetch_with_retry(page_url, timeout=30, session=session)
     except Exception as e:
-        print(f"[today page fetch failed ({e})]")
+        print(f"[page fetch failed ({e})]")
         return []
-    if resp.status_code != 200 or not resp.text:
+    if resp is None or resp.status_code != 200 or not resp.text:
         return []
-    out = []
-    seen = set()
-    pattern = (r'href="([^"]*?/en/football/matches/[^"]+?)"[^>]*>'
-               r'.*?class="date_bah"[^>]*>\s*'
-               r"(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2})")
-    for href, date in re.findall(pattern, resp.text):
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    out, seen = [], set()
+    for row in soup.find_all("div"):
+        classes = row.get("class") or []
+        if not any(c == "rcnt" or c.startswith("rcnt ") or c.startswith("rcnt_")
+                   for c in classes):
+            continue
+        anchor = row.find("a", class_="tnmscn")
+        if anchor is None:
+            continue
+        href = anchor.get("href") or ""
         if href.startswith("//"):
             href = "https:" + href
         elif href.startswith("/"):
@@ -8133,13 +8148,35 @@ def _today_page_links_with_kickoff(today_page: str, session) -> list:
         if href in seen:
             continue
         seen.add(href)
+        league = ""
+        for tag in row.find_all(attrs={"onclick": True}):
+            m = re.search(r"getstag\(\s*this\s*,\s*\d+\s*,\s*'([^']*)'\s*,\s*'([^']*)'",
+                          tag["onclick"])
+            if m:
+                league = f"{m.group(1)} — {m.group(2)}"
+                break
         kickoff = None
-        try:
-            kickoff = datetime.strptime(date.strip(), "%d/%m/%Y %H:%M")
-        except ValueError:
-            pass
-        out.append({"url": href, "kickoff": kickoff})
+        mark = anchor.find("span", class_="date_bah") or row.find("span", class_="date_bah")
+        text = mark.get_text(" ", strip=True) if mark else ""
+        for fmt in ("%d/%m/%Y %H:%M", "%d/%m/%Y", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            try:
+                kickoff = datetime.strptime(text.strip(), fmt)
+                break
+            except ValueError:
+                continue
+        out.append({"url": href, "kickoff": kickoff, "league": league})
     return out
+
+
+def _today_page_links_with_kickoff(today_page: str, session) -> list:
+    """Match URLs + kickoff hard-coded into the today page HTML.
+
+    Thin alias over ``_page_links_with_kickoff`` kept for its callers: the
+    page embeds match rows the getrs.php feed misses (promoted/overnight
+    fixtures), and each row carries its kickoff inline, so no per-match
+    request is needed.
+    """
+    return _page_links_with_kickoff(today_page, session)
 
 
 def _write_links_file(out_file: str, urls, meta: dict | None = None) -> None:
@@ -8308,12 +8345,80 @@ def _filter_high_leagues(rows: list, min_accuracy: float, min_matches: int) -> l
     return kept
 
 
+def _filter_hot_leagues(rows: list, days: int = 7,
+                        min_recent_matches: int = 5,
+                        long_run_accuracy: float = 60.0,
+                        min_long_run_matches: int = 30) -> list:
+    """Keep fixtures from leagues in good form OR with a proven record.
+
+    A league with a usable recent sample (>= ``min_recent_matches`` scored
+    picks in the last ``days``) is kept when its rating is HOT or WARM and
+    dropped when it is COLD. A league whose recent window is too thin to
+    rate falls back to its long-run record: kept when that record clears
+    ``long_run_accuracy`` over ``min_long_run_matches`` picks. A league with
+    neither is dropped — unknown is not proven.
+
+    The recent-only rule this replaces blocked nearly every fixture: only
+    ~250 of 1,299 measured competitions have 5+ scored picks in a week, and
+    n=5 is below the house sample floor anyway. The long-run fallback uses
+    the same base-relative score as ``--high-leagues`` (50 = own base rate).
+    """
+    try:
+        import league_stats
+    except Exception as exc:
+        print(f"[league accuracy lookup failed: {exc}]")
+        return rows
+
+    recent_cache, long_cache = {}, {}
+    kept, passing, rejected = [], {}, {}
+    for r in rows:
+        name = r.get("league") or ""
+        if name not in recent_cache:
+            recent_cache[name] = league_stats.league_stat(name, days=days)
+            long_cache[name] = league_stats.league_stat(name)
+        recent, long_run = recent_cache[name], long_cache[name]
+        if recent["n"] >= min_recent_matches:
+            reason = "recent"
+            ok = _recent_rating(recent) in ("hot", "warm")
+            edge, n = recent["edge_pts"], recent["n"]
+        else:
+            reason = "long-run"
+            ok = (long_run["n"] >= min_long_run_matches
+                  and 50.0 + long_run["edge_pts"] >= long_run_accuracy)
+            edge, n = long_run["edge_pts"], long_run["n"]
+        if not ok:
+            rejected[name] = [reason, edge, n]
+            continue
+        kept.append(r)
+        entry = passing.setdefault(name, [reason, edge, n, 0])
+        entry[3] += 1
+
+    print(f"[hot-league filter: last {days}d HOT/WARM, or thin-recent leagues "
+          f"with long-run score ≥{long_run_accuracy:g} over "
+          f"≥{min_long_run_matches} picks]")
+    if passing:
+        print("  kept:")
+        for name, (reason, edge, n, cnt) in sorted(
+                passing.items(), key=lambda x: -x[1][3]):
+            print(f"    {name:42s} {edge:+5.1f}pt  n={n:4d}  {reason:7s} "
+                  f"{cnt} fixture(s)")
+    print(f"  dropped {len(rows) - len(kept)} fixture(s) from {len(recent_cache)} "
+          "league(s) cold or unproven")
+    if rejected:
+        best = sorted(rejected.items(), key=lambda x: -x[1][1])[:5]
+        print("  best rejected: " + ", ".join(
+            f"{name} {edge:+.1f}pt n={n} ({reason})"
+            for name, (reason, edge, n) in best))
+    return kept
+
+
 def fetch_today_links(leagues_file: str = "data/leagues_db.json",
                       out_file: str | None = None,
                       today_page: str = "https://www.forebet.com/en/football-tips-and-predictions-for-today",
                       now: datetime | None = None,
                       days: int = 1,
                       high_leagues: bool = False,
+                      hot_leagues: bool = False,
                       min_league_accuracy: float = 70.0,
                       min_league_matches: int = 30) -> str:
     """Fetch upcoming matches and write match URLs to a links file.
@@ -8325,7 +8430,9 @@ def fetch_today_links(leagues_file: str = "data/leagues_db.json",
 
     ``days=1`` keeps the original window: now through tomorrow 06:00. ``days>1``
     loops the same feed once per day out to that horizon. With ``high_leagues``,
-    only fixtures in leagues whose measured accuracy clears the bar are kept.
+    only fixtures in leagues whose measured accuracy clears the bar are kept;
+    with ``hot_leagues``, only fixtures from leagues in good recent form or
+    with a proven long-run record (see ``_filter_hot_leagues``).
     """
     import time
     from datetime import timedelta
@@ -8334,8 +8441,13 @@ def fetch_today_links(leagues_file: str = "data/leagues_db.json",
 
     days = max(1, int(days or 1))
     if out_file is None:
+        tags = []
         if high_leagues:
-            out_file = f"links/high_{days}d.html"
+            tags.append("high")
+        if hot_leagues:
+            tags.append("hot")
+        if tags:
+            out_file = f"links/{'_'.join(tags)}_{days}d.html"
         elif days > 1:
             out_file = f"links/today_{days}d.html"
         else:
@@ -8413,7 +8525,8 @@ def fetch_today_links(leagues_file: str = "data/leagues_db.json",
             print(f"[merging {len(extra)} today-page link(s) missing from AJAX]")
             for m in extra:
                 uniq.append({"url": m["url"], "home_team": "", "away_team": "",
-                             "kickoff": m["kickoff"], "league": ""})
+                             "kickoff": m["kickoff"],
+                             "league": m.get("league") or ""})
     else:
         if not used_ajax:
             print("[HTML fallback — AJAX never ran]")
@@ -8427,35 +8540,59 @@ def fetch_today_links(leagues_file: str = "data/leagues_db.json",
                     continue
                 if r["url"] in all_by_url:
                     continue
-                all_by_url[r["url"]] = r
-                per_league[name] = per_league.get(name, 0) + 1
+                row = dict(r)
+                row["league"] = row.get("league") or name
+                all_by_url[r["url"]] = row
+                per_league[row["league"]] = per_league.get(row["league"], 0) + 1
 
-        with open(leagues_file) as f:
-            leagues = json.load(f)
+        # Server-rendered day pages first: one request each carries the whole
+        # day (Forebet no longer embeds the ltodrows(...) AJAX bootstrap).
+        base_page = today_page.rsplit("-for-today", 1)[0]
+        for page in (today_page, base_page + "-for-tomorrow"):
+            collect("", _page_links_with_kickoff(page, session))
 
-        paths = [("All leagues (predictions-for-today)", today_page)]
-        for code, info in leagues.items():
-            path = info.get("league_url_path")
-            if not path:
-                continue
-            name = f"{info.get('country', '')} — {info.get('league', code)}"
-            paths.append((name, path))
+        # League pages are the last resort: 200+ requests, so only pay for
+        # them when the day pages produced nothing.
+        if not all_by_url:
+            with open(leagues_file) as f:
+                leagues = json.load(f)
 
-        total = len(paths)
-        for i, (name, path) in enumerate(paths, 1):
-            print(f"[{i}/{total}] {name}", flush=True)
-            collect(name, scrape_league_upcoming(path, league_name=name, session=session))
-            time.sleep(0.5)
+            paths = []
+            for code, info in leagues.items():
+                path = info.get("league_url_path")
+                if not path:
+                    continue
+                name = f"{info.get('country', '')} — {info.get('league', code)}"
+                paths.append((name, path))
+
+            total = len(paths)
+            for i, (name, path) in enumerate(paths, 1):
+                if i == 1 or i % 25 == 0:
+                    print(f"[{i}/{total}] {name}", flush=True)
+                collect(name, scrape_league_upcoming(path, league_name=name,
+                                                     session=session))
+                time.sleep(0.5)
 
         uniq = list(all_by_url.values())
 
     if high_leagues and uniq:
         uniq = _filter_high_leagues(uniq, min_league_accuracy, min_league_matches)
+    if hot_leagues and uniq:
+        uniq = _filter_hot_leagues(uniq)
+    if high_leagues or hot_leagues:
+        # The country summary describes the slate that was written, not the
+        # raw feed: a filtered-out fixture must not still be counted.
+        per_league = {}
+        for r in uniq:
+            name = r.get("league") or "unknown"
+            per_league[name] = per_league.get(name, 0) + 1
 
     os.makedirs(os.path.dirname(out_file) or ".", exist_ok=True)
     meta = {"days": days}
     if high_leagues:
         meta.update(high=1, acc=f"{min_league_accuracy:g}", n=min_league_matches)
+    if hot_leagues:
+        meta["hot"] = 1
     _write_links_file(out_file, [r["url"] for r in uniq], meta=meta)
 
     if days <= 1:
@@ -8472,8 +8609,8 @@ def fetch_today_links(leagues_file: str = "data/leagues_db.json",
     for country, (n, leagues_n) in sorted(by_country.items(), key=lambda x: -x[1][0])[:25]:
         print(f"  {country:16s} {n:3d} matches across {leagues_n} leagues")
     if not uniq:
-        print("[warning] no fixtures survived — check --min-league-accuracy "
-              "and --min-league-matches")
+        print("[warning] no fixtures survived — check the league filters "
+              "(--hot-leagues / --min-league-accuracy)")
     elif days <= 1 and len(uniq) < 25:
         print(f"[warning] only {len(uniq)} fixtures — a busy evening should be "
               "40–90; re-run `pr --today` if this looks low")
@@ -8513,14 +8650,17 @@ def _fetch_rolling_links(weekend: bool = False,
                          leagues_file: str = "data/leagues_db.json",
                          out_file: str | None = None,
                          today_page: str = "https://www.forebet.com/en/football-tips-and-predictions-for-today",
-                         now: datetime | None = None) -> str:
+                         now: datetime | None = None,
+                         hot_leagues: bool = False) -> str:
     """Shared fetch for the rolling Mon–Fri / Sat–Sun slates.
 
     Primary source: Forebet's getrs.php AJAX endpoint (one call per target
     day), the same endpoint that powers --today. Falls back to scraping the
     league pages from leagues_db.json if the AJAX fetch fails. Matches already
     in progress (kickoff < now) are dropped. ``out_file=None`` picks the mode's
-    default path; the CLI passes ``args.out`` through unchanged.
+    default path; the CLI passes ``args.out`` through unchanged. With
+    ``hot_leagues``, only fixtures from leagues in good recent form or with a
+    proven long-run record are kept.
     """
     import time
     from datetime import timedelta
@@ -8529,7 +8669,8 @@ def _fetch_rolling_links(weekend: bool = False,
 
     label = "Sat–Sun" if weekend else "Mon–Fri"
     if not out_file:
-        out_file = "links/weekend.html" if weekend else "links/weekday.html"
+        base = "weekend" if weekend else "weekday"
+        out_file = f"links/hot_{base}.html" if hot_leagues else f"links/{base}.html"
 
     now = now or datetime.now()
     start_date, end_date = _rolling_slate_dates(now, weekend)
@@ -8582,31 +8723,58 @@ def _fetch_rolling_links(weekend: bool = False,
                     continue
                 if r["url"] in all_by_url:
                     continue
-                all_by_url[r["url"]] = r
-                per_league[name] = per_league.get(name, 0) + 1
+                row = dict(r)
+                row["league"] = row.get("league") or name
+                all_by_url[r["url"]] = row
+                per_league[row["league"]] = per_league.get(row["league"], 0) + 1
 
-        with open(leagues_file) as f:
-            leagues = json.load(f)
+        # Server-rendered day pages first (one request each); the getrs.php
+        # AJAX bootstrap is no longer embedded in them.
+        base_page = today_page.rsplit("-for-today", 1)[0]
+        page_urls = [today_page, base_page + "-for-tomorrow"]
+        if weekend:
+            page_urls.append(base_page + "-for-the-weekend")
+        for page in page_urls:
+            collect("", _page_links_with_kickoff(page, session))
 
-        paths = []
-        for code, info in leagues.items():
-            path = info.get("league_url_path")
-            if not path:
-                continue
-            name = f"{info.get('country', '')} — {info.get('league', code)}"
-            paths.append((name, path))
+        # League pages are the last resort: 200+ requests, so only pay for
+        # them when the day pages produced nothing.
+        if not all_by_url:
+            with open(leagues_file) as f:
+                leagues = json.load(f)
 
-        total = len(paths)
-        for i, (name, path) in enumerate(paths, 1):
-            print(f"[{i}/{total}] {name}", flush=True)
-            collect(name, scrape_league_upcoming(path, league_name=name, session=session))
-            time.sleep(0.5)
+            paths = []
+            for code, info in leagues.items():
+                path = info.get("league_url_path")
+                if not path:
+                    continue
+                name = f"{info.get('country', '')} — {info.get('league', code)}"
+                paths.append((name, path))
+
+            total = len(paths)
+            for i, (name, path) in enumerate(paths, 1):
+                if i == 1 or i % 25 == 0:
+                    print(f"[{i}/{total}] {name}", flush=True)
+                collect(name, scrape_league_upcoming(path, league_name=name,
+                                                     session=session))
+                time.sleep(0.5)
 
         uniq = list(all_by_url.values())
 
+    if hot_leagues and uniq:
+        uniq = _filter_hot_leagues(uniq)
+        # Summarise the slate that was written, not the raw feed.
+        per_league = {}
+        for r in uniq:
+            name = r.get("league") or "unknown"
+            per_league[name] = per_league.get(name, 0) + 1
+
     # _write_links_file() makes the parent directory. Passing args.out=None
     # straight through used to crash here on os.path.dirname(None).
-    _write_links_file(out_file, [r["url"] for r in uniq])
+    if hot_leagues:
+        _write_links_file(out_file, [r["url"] for r in uniq], meta={"hot": 1})
+    else:
+        _write_links_file(out_file, [r["url"] for r in uniq])
 
     print(f"\nFetched {len(uniq)} matches {label} ({start_date} → {end_date})")
     by_country = {}
@@ -8624,20 +8792,23 @@ def _fetch_rolling_links(weekend: bool = False,
 def fetch_weekday_links(leagues_file: str = "data/leagues_db.json",
                         out_file: str | None = None,
                         today_page: str = "https://www.forebet.com/en/football-tips-and-predictions-for-today",
-                        now: datetime | None = None) -> str:
+                        now: datetime | None = None,
+                        hot_leagues: bool = False) -> str:
     """Fetch all upcoming Mon–Fri matches → links/weekday.html.
 
     Covers this week's remaining fixtures mid-week, next week's on the
     weekend. AJAX per day, with the league-page fallback if it is unavailable.
     """
     return _fetch_rolling_links(False, leagues_file=leagues_file,
-                                out_file=out_file, today_page=today_page, now=now)
+                                out_file=out_file, today_page=today_page,
+                                now=now, hot_leagues=hot_leagues)
 
 
 def fetch_weekend_links(leagues_file: str = "data/leagues_db.json",
                         out_file: str | None = None,
                         today_page: str = "https://www.forebet.com/en/football-tips-and-predictions-for-today",
-                        now: datetime | None = None) -> str:
+                        now: datetime | None = None,
+                        hot_leagues: bool = False) -> str:
     """Fetch all upcoming Sat–Sun matches → links/weekend.html.
 
     Covers the coming Saturday and Sunday (today + Sunday on a Saturday; on
@@ -8645,7 +8816,8 @@ def fetch_weekend_links(leagues_file: str = "data/leagues_db.json",
     fallback as the weekday slate.
     """
     return _fetch_rolling_links(True, leagues_file=leagues_file,
-                                out_file=out_file, today_page=today_page, now=now)
+                                out_file=out_file, today_page=today_page,
+                                now=now, hot_leagues=hot_leagues)
 
 
 def _resolve_links_path(path: str) -> str:
@@ -10011,6 +10183,10 @@ Modes:
                                     30-day slate of measured-high-accuracy leagues
                                     → links/high_30d.html; tune the bar with
                                     --min-league-accuracy / --min-league-matches
+  predict.py --today --hot          Today's slate restricted to leagues in
+                                    form (7d HOT/WARM, or proven long-run)
+                                    → links/hot_1d.html; also works with
+                                    --tomorrow/--weekday/--weekend
   predict.py results                Update existing reports with match results (no duplicates)
   predict.py --review               Review past predictions vs actual results
   predict.py --learn <url>           Automated learning from results page
@@ -10057,6 +10233,12 @@ Options:
                         help="With --today, keep only leagues whose measured "
                              "base-relative score clears --min-league-accuracy "
                              "over at least --min-league-matches resolved picks")
+    parser.add_argument("--hot-leagues", "--hot", action="store_true",
+                        dest="hot_leagues",
+                        help="With --today/--tomorrow/--weekday/--weekend, keep "
+                             "only leagues in good form: HOT/WARM over the last "
+                             "7 days, or (when that sample is thin) a long-run "
+                             "base-relative score ≥60 over ≥30 resolved picks")
     parser.add_argument("--min-league-accuracy", type=float, default=70.0,
                         metavar="PCT", help="Minimum base-relative league score "
                         "for --high-leagues (50 = base rate; default: 70)")
@@ -10262,17 +10444,20 @@ Options:
     if args.today:
         fetch_today_links(
             out_file=args.out, days=args.days, high_leagues=args.high_leagues,
+            hot_leagues=args.hot_leagues,
             min_league_accuracy=args.min_league_accuracy,
             min_league_matches=args.min_league_matches)
         return
 
     if args.tomorrow:
         # Fetch a 2-day window (today + tomorrow) and note it clearly.
-        out_file = args.out or "links/tomorrow.html"
+        out_file = args.out or ("links/hot_tomorrow.html" if args.hot_leagues
+                                else "links/tomorrow.html")
         fetch_today_links(
             out_file=out_file,
             days=2,
             high_leagues=args.high_leagues,
+            hot_leagues=args.hot_leagues,
             min_league_accuracy=args.min_league_accuracy,
             min_league_matches=args.min_league_matches)
         # Add a note in the links file
@@ -10291,11 +10476,11 @@ Options:
         return
 
     if args.weekday:
-        fetch_weekday_links(out_file=args.out)
+        fetch_weekday_links(out_file=args.out, hot_leagues=args.hot_leagues)
         return
 
     if args.weekend:
-        fetch_weekend_links(out_file=args.out)
+        fetch_weekend_links(out_file=args.out, hot_leagues=args.hot_leagues)
         return
 
     if args.file:
@@ -10307,26 +10492,32 @@ Options:
         if not args.no_refresh:
             base = os.path.basename(args.file)
             kind = {"today.html": "today", "weekday.html": "weekday",
-                    "weekend.html": "weekend"}.get(base)
-            if kind is None and re.match(r"^(?:high|today)_\d+d\.html$", base):
+                    "weekend.html": "weekend",
+                    "hot_weekday.html": "weekday",
+                    "hot_weekend.html": "weekend",
+                    "hot_tomorrow.html": "today"}.get(base)
+            if kind is None and re.match(
+                    r"^(?:(?:high|hot)(?:_(?:high|hot))?|today)_\d+d\.html$", base):
                 kind = "today"
             if kind:
                 stale, why = _slate_needs_refresh(args.file, kind)
                 if stale:
                     log(f"[{args.file}] is out of date — {why}. Refreshing…")
                     try:
+                        meta = _slate_meta(args.file)
+                        hot = bool(int(meta.get("hot", 0)))
                         if kind == "today":
-                            meta = _slate_meta(args.file)
                             fetch_today_links(
                                 out_file=args.file,
                                 days=int(meta.get("days", 1)),
                                 high_leagues=bool(int(meta.get("high", 0))),
+                                hot_leagues=hot,
                                 min_league_accuracy=float(meta.get("acc", 70.0)),
                                 min_league_matches=int(meta.get("n", 30)))
                         elif kind == "weekend":
-                            fetch_weekend_links(out_file=args.file)
+                            fetch_weekend_links(out_file=args.file, hot_leagues=hot)
                         else:
-                            fetch_weekday_links(out_file=args.file)
+                            fetch_weekday_links(out_file=args.file, hot_leagues=hot)
                     except Exception as exc:
                         log(f"  [refresh failed: {exc} — using the existing file]")
 

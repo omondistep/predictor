@@ -254,10 +254,21 @@ def audit():
     # markets with different base rates (DC hits ~85%, 1X2 ~40%) and produced
     # a spurious "underconfidence" reading: per market the model is mostly
     # OVERCONFIDENT (realised hit sits below stated model_prob).
-    rows = _try(
-        "SELECT confidence, market, COUNT(*) n, SUM(correct) correct "
-        "FROM calibration_log GROUP BY confidence, market ORDER BY n DESC"
-    )
+    # Canonical rows only: one per resolved match (its current primary),
+    # deduped of repeated-run and candidate duplicates.
+    from database import get_canonical_calibration_rows
+    _agg_conf = {}
+    for _r in get_canonical_calibration_rows():
+        if _r["correct"] is None:
+            continue
+        _k = (_r["confidence"] or "unknown", _r["market"] or "default")
+        _d = _agg_conf.setdefault(_k, {"n": 0, "correct": 0})
+        _d["n"] += 1
+        _d["correct"] += int(_r["correct"])
+    rows = [
+        {"confidence": c, "market": m, "n": d["n"], "correct": d["correct"]}
+        for (c, m), d in sorted(_agg_conf.items(), key=lambda kv: (-kv[1]["n"], kv[0]))
+    ]
     if isinstance(rows, dict):
         report["confidence"] = rows
     else:
@@ -275,13 +286,21 @@ def audit():
         report["confidence"] = buckets
 
     # B. Worst / best leagues per market
-    rows = _try(
-        "SELECT m.league, c.market, COUNT(*) n, SUM(c.correct) correct "
-        "FROM calibration_log c JOIN matches m ON m.id = c.match_id "
-        "GROUP BY m.league, c.market "
-        "HAVING COUNT(*) >= ? ORDER BY (SUM(c.correct)*1.0/COUNT(*)) ASC",
-        (MIN_LEAGUE_SAMPLES,),
-    )
+    _agg_league = {}
+    for _r in get_canonical_calibration_rows():
+        if _r["correct"] is None:
+            continue
+        _league = _r["league"] or _r["m_league"] or "unknown"
+        _k = (_league, _r["market"] or "default")
+        _d = _agg_league.setdefault(_k, {"n": 0, "correct": 0})
+        _d["n"] += 1
+        _d["correct"] += int(_r["correct"])
+    rows = [
+        {"league": l, "market": m, "n": d["n"], "correct": d["correct"]}
+        for (l, m), d in sorted(_agg_league.items(),
+                                key=lambda kv: (kv[1]["correct"] / kv[1]["n"]))
+        if d["n"] >= MIN_LEAGUE_SAMPLES
+    ]
     if isinstance(rows, dict):
         report["league_market"] = rows
     else:
