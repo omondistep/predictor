@@ -764,6 +764,43 @@ def get_profile(league_key: str) -> dict:
 # Analysis Engine
 # ─────────────────────────────────────────────
 
+
+# Runtime config helpers (prediction_config.json)
+def _rec_min():
+    import json
+    from pathlib import Path
+    try:
+        cfg = json.loads(
+            Path(__file__).parent / "data" / "prediction_config.json"
+            .read_text()
+        )
+        return cfg.get("recent_fb_min_samples", _def_rec_min)
+    except Exception:
+        return _def_rec_min
+
+def _rec_k():
+    import json
+    from pathlib import Path
+    try:
+        cfg = json.loads(
+            Path(__file__).parent / "data" / "prediction_config.json"
+            .read_text()
+        )
+        return cfg.get("recent_fb_cred_k", _def_rec_k)
+    except Exception:
+        return _def_rec_k
+
+def _rec_boost():
+    import json
+    from pathlib import Path
+    try:
+        cfg = json.loads(
+            Path(__file__).parent / "data" / "prediction_config.json"
+            .read_text()
+        )
+        return cfg.get("recent_fb_max_boost", _def_rec_boost)
+    except Exception:
+        return _def_rec_boost
 CONF_RANK = {"Near Certain": 0, "High": 1, "Medium-High": 2, "Medium": 3, "Low": 4}
 CONF_LABELS = ["Near Certain", "High", "Medium-High", "Medium", "Low"]
 
@@ -807,7 +844,22 @@ _MARKET_THRESHOLDS["1H"] = {
 
 # Minimum estimated success probability for a match to qualify as a Banker
 # bet (highest probability-of-success report).
-BANKER_MIN_PCT = 0.72
+# BANKER_MIN_PCT (minimum success probability for Banker bet) loaded from
+# data/prediction_config.json at runtime; default 0.72.
+_def_banker_min_pct = 0.72
+
+
+def _banker_min_pct():
+    import json
+    from pathlib import Path
+    try:
+        cfg = json.loads(
+            Path(__file__).parent / "data" / "prediction_config.json"
+            .read_text()
+        )
+        return cfg.get("banker_min_pct", _def_banker_min_pct)
+    except Exception:
+        return _def_banker_min_pct
 
 def _get_league_difficulty(league: str) -> dict:
     """Difficulty of one exact competition, judged against its own base rates.
@@ -2160,9 +2212,15 @@ def _get_dynamic_weights(league_key: str, market: str = "1X2"):
 # ignore samples < MIN_SAMPLES; credibility-shrink; cap).  It can only RAISE
 # the `forebet` weight, never lower it, and only when Forebet is measurably
 # ahead in this exact competition over a sufficient recent sample.
-_RECENT_FB_MIN_SAMPLES = 25          # house floor (league_stats.MIN_SAMPLES)
-_RECENT_FB_CRED_K = 120.0            # empirical-Bayes shrinkage (league_stats.CREDIBILITY_K)
-_RECENT_FB_MAX_BOOST = 0.50          # +<=50% on the forebet weight
+# _rec_min() (minimum scored picks for recent form) loaded from
+# data/prediction_config.json at runtime; default 25 (house floor).
+_def_rec_min = 25
+# _rec_k() (empirical-Bayes shrinkage constant) loaded from
+# data/prediction_config.json at runtime; default 120.0.
+_def_rec_k = 120.0
+# _rec_boost() (max boost from forebet weight) loaded from
+# data/prediction_config.json at runtime; default 0.50 (+50%).
+_def_rec_boost = 0.50
 
 
 def _apply_recent_forebet_lead(dynamic_weights, league_label: str,
@@ -2171,7 +2229,7 @@ def _apply_recent_forebet_lead(dynamic_weights, league_label: str,
 
     Compares Forebet's own accuracy vs our accuracy for the SAME exact
     competition + market over the SAME window (`league_stats`).  A boost is
-    applied only if BOTH series have n >= _RECENT_FB_MIN_SAMPLES AND Forebet
+    applied only if BOTH series have n >= _rec_min() AND Forebet
     is ahead; it is shrunk by n/(n+K) and capped.  Everything else passes
     through unchanged; `ensemble_predict` re-normalises.  Never reduces the
     forebet weight here.  Returns a copy; input is not mutated.
@@ -2187,12 +2245,12 @@ def _apply_recent_forebet_lead(dynamic_weights, league_label: str,
         n_model = model.get("n", 0)
         n_fb = forebet.get("n", 0)
         n = min(n_model, n_fb)
-        if (n >= _RECENT_FB_MIN_SAMPLES and forebet.get("measured")
+        if (n >= _rec_min() and forebet.get("measured")
                 and model.get("measured")):
             lead = forebet.get("pct", 0.0) - model.get("pct", 0.0)
             if lead > 0:
-                shrink = (n / (n + _RECENT_FB_CRED_K)) * min(lead / 100.0, _RECENT_FB_MAX_BOOST)
-                boost = min(_RECENT_FB_MAX_BOOST, shrink)
+                shrink = (n / (n + _rec_k())) * min(lead / 100.0, _rec_boost())
+                boost = min(_rec_boost(), shrink)
                 cur = base.get("forebet", 0.25)
                 base["forebet"] = cur * (1.0 + boost)
                 # ensemble_predict uses the measured profile as its base weight
@@ -4723,7 +4781,23 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
         return None
 
     # Minimum odds floor by confidence level — prevents value destruction
-    ODDS_FLOORS = {"Near Certain": 1.10, "High": 1.18, "Medium-High": 1.28, "Medium": 1.50}
+    # ODDS_FLOORS (minimum fair odds per confidence) loaded from
+# data/prediction_config.json at runtime; defaults match original values.
+_def_odds_floors = {"Near Certain": 1.10, "High": 1.18,
+                    "Medium-High": 1.28, "Medium": 1.50}
+
+
+def _odds_floors():
+    import json
+    from pathlib import Path
+    try:
+        cfg = json.loads(
+            Path(__file__).parent / "data" / "prediction_config.json"
+            .read_text()
+        )
+        return cfg.get("odds_floors", _def_odds_floors)
+    except Exception:
+        return _def_odds_floors
 
     def _value_adjust(conf: str, market: str, pick: str):
         """Return adjusted confidence or None to skip the pick based on odds value."""
@@ -4732,11 +4806,11 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
             return conf  # No market odds available — trust model
         implied = 1.0 / po
         # Cap confidence if odds are too low for that level
-        for level, floor in sorted(ODDS_FLOORS.items(), key=lambda x: CONF_RANK[x[0]]):
+        for level, floor in sorted(_odds_floors().items(), key=lambda x: CONF_RANK[x[0]]):
             if CONF_RANK.get(conf, 99) <= CONF_RANK[level] and po < floor:
                 conf = level
         # Skip Medium picks with odds below floor (no lower level to downgrade to)
-        if conf == "Medium" and po < ODDS_FLOORS.get("Medium", 1.5):
+        if conf == "Medium" and po < _odds_floors().get("Medium", 1.5):
             return None
         return conf
 
@@ -6400,7 +6474,22 @@ WRITE_LEGACY_REPORTS = False
 # weekday slate takes ~20 minutes; publishing every 50 means there is always a
 # current report to open instead of a terminal that looks hung. Module-level so
 # tests can shrink it.
-PUBLISH_EVERY = 50
+# PUBLISH_EVERY (progress snapshot interval) loaded from
+# data/prediction_config.json at runtime; default 50 matches.
+_def_publish_every = 50
+
+
+def _publish_every():
+    import json
+    from pathlib import Path
+    try:
+        cfg = json.loads(
+            Path(__file__).parent / "data" / "prediction_config.json"
+            .read_text()
+        )
+        return cfg.get("publish_every", _def_publish_every)
+    except Exception:
+        return _def_publish_every
 
 
 def _write_html(results, all_urls, compare_forebet, high_only,
@@ -6882,8 +6971,24 @@ def _write_html(results, all_urls, compare_forebet, high_only,
     # confidence tier's LIVE calibrated accuracy, uplifted by independent,
     # historically-validated confirmations (dual-model >80%, consensus/best,
     # Forebet agreement, positive Kelly edge).
-    CONF_BASE = {"Near Certain": 0.85, "High": 0.78,
-                 "Medium-High": 0.70, "Medium": 0.62, "Low": 0.52}
+    # CONF_BASE is loaded from data/prediction_config.json at runtime;
+# the default below matches the original hardcoded values.
+_def_conf_base = {"Near Certain": 0.85, "High": 0.78,
+                  "Medium-High": 0.70, "Medium": 0.62, "Low": 0.52}
+
+
+def _conf_base():
+    """Per-confidence base rates, loaded from prediction_config.json."""
+    import json
+    from pathlib import Path
+    try:
+        cfg = json.loads(
+            Path(__file__).parent / "data" / "prediction_config.json"
+            .read_text()
+        )
+        return cfg.get("conf_base", _def_conf_base)
+    except Exception:
+        return _def_conf_base
 
     def _banker_eval(r):
         """Estimated success probability for the default pick, else None when
@@ -6891,7 +6996,7 @@ def _write_html(results, all_urls, compare_forebet, high_only,
         conf = r.get("confidence", "")
         if CONF_RANK.get(conf, 99) > CONF_RANK["Medium"]:
             return None
-        base = CONF_HIST.get(conf, CONF_BASE.get(conf, 0.52))
+        base = CONF_HIST.get(conf, _conf_base().get(conf, 0.52))
         scr, sigs = base, []
         d80 = _high80_data(r)
         if d80 and d80["shared"]:
@@ -7839,7 +7944,7 @@ applyFilters();
     banker_results = []
     for r in results:
         be = _banker_eval(r)
-        if be and be["pct"] >= BANKER_MIN_PCT:
+        if be and be["pct"] >= _banker_min_pct():
             r["_banker_pct"] = be["pct"]
             r["_banker_base"] = be["base"]
             r["_banker_signals"] = be["signals"]

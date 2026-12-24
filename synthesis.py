@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from database import get_base_rates, pick_base_rate
+import odds_guard
 
 
 # Confidence -> numeric 0..1 (higher = more confident)
@@ -122,14 +123,51 @@ def _dir_for_1x2(ctx: MatchContext) -> Optional[float]:
     return (ctx.p_away - ctx.p_home) / max(ctx.p_home + ctx.p_draw + ctx.p_away, 1e-6)
 
 
+def _num(x) -> Optional[float]:
+    """Coerce to a finite float, else None."""
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    if v != v or v in (float("inf"), float("-inf")):
+        return None
+    return v
+
+
 def _forebet_dir(ctx: MatchContext) -> Optional[float]:
-    if not ctx.odds_home or not ctx.odds_draw or not ctx.odds_away:
-        return None
-    ih, idr, ia = 1 / ctx.odds_home, 1 / ctx.odds_draw, 1 / ctx.odds_away
-    tot = ih + idr + ia
-    if tot <= 0:
-        return None
-    return (ia - ih) / tot
+    """Net direction from Forebet's own percentages, falling back to
+    validated odds. Forebet percentages are almost always present and are
+    reliable; the raw odds slot often does not pass odds_guard."""
+    fh = _num(ctx.fb_home_pct)
+    fd = _num(ctx.fb_draw_pct)
+    fa = _num(ctx.fb_away_pct)
+    if fh is not None and fd is not None and fa is not None:
+        total = fh + fd + fa
+        if total > 0:
+            return (fa - fh) / total
+    verdict = odds_guard.validate_1x2(
+        ctx.odds_home, ctx.odds_draw, ctx.odds_away)
+    if verdict.ok and verdict.devig:
+        fair_h, _fair_d, fair_a = verdict.devig
+        return fair_a - fair_h
+    return None
+
+
+def _validated_1x2(ctx: MatchContext):
+    """Return ((home, draw, away), devig_probs) only when odds_guard passes."""
+    verdict = odds_guard.validate_1x2(
+        ctx.odds_home, ctx.odds_draw, ctx.odds_away,
+        ctx.fb_home_pct, ctx.fb_draw_pct, ctx.fb_away_pct)
+    if verdict.ok and verdict.devig:
+        return (float(ctx.odds_home), float(ctx.odds_draw), float(ctx.odds_away)), verdict.devig
+    return None
+
+
+def _validated_pair(a, b):
+    verdict = odds_guard.validate_ou(a, b)
+    if verdict.ok:
+        return float(a), float(b)
+    return None
 
 
 def component_agreement(ctx: MatchContext):
@@ -173,7 +211,22 @@ def component_agreement(ctx: MatchContext):
 # ---------------------------------------------------------------------------
 # When real decimal odds are missing, derive an effective price from Forebet's
 # win percentages (almost always present) by stripping the bookmaker vig.
-VIG_HAIRCUT = 0.92  # keep ~8% margin out of the derived price
+# VIG_HAIRCUT (de-vig margin kept out of derived price) loaded from
+# data/prediction_config.json at runtime; default 0.92 keeps ~8% margin.
+_def_vig_haircut = 0.92
+
+
+def _vig_haircut():
+    import json
+    from pathlib import Path
+    try:
+        cfg = json.loads(
+            Path(__file__).parent / "data" / "prediction_config.json"
+            .read_text()
+        )
+        return cfg.get("vig_haircut", _def_vig_haircut)
+    except Exception:
+        return _def_vig_haircut
 
 
 def _derive_odds_from_fb(pct_home, pct_draw, pct_away, pick):
@@ -184,7 +237,7 @@ def _derive_odds_from_fb(pct_home, pct_draw, pct_away, pick):
     implied = pct / 100.0
     if implied >= 1.0:
         return None
-    return round(1.0 / (implied / VIG_HAIRCUT), 3)
+    return round(1.0 / (implied / _vig_haircut()), 3)
 
 
 def edge_for(ctx: MatchContext, market: str, pick: str) -> Optional[float]:
@@ -199,27 +252,37 @@ def edge_for(ctx: MatchContext, market: str, pick: str) -> Optional[float]:
     odds = None
     prob = None
     if market == "1X2":
-        odds = {"Home win": ctx.odds_home, "Draw": ctx.odds_draw, "Away win": ctx.odds_away}.get(pick)
+        triple = _validated_1x2(ctx)
+        if triple:
+            prices, _fair = triple
+            odds = {"Home win": prices[0], "Draw": prices[1], "Away win": prices[2]}.get(pick)
         if odds is None or odds <= 1.0:
             odds = _derive_odds_from_fb(ctx.fb_home_pct, ctx.fb_draw_pct, ctx.fb_away_pct, pick)
         prob = {"Home win": ctx.p_home, "Draw": ctx.p_draw, "Away win": ctx.p_away}.get(pick)
     elif market == "O/U":
-        if pick == "Over 2.5":
-            odds, prob = ctx.odds_over25, ctx.p_over25
-        elif pick == "Under 2.5":
-            odds, prob = ctx.odds_under25, ctx.p_under25
+        pair = _validated_pair(ctx.odds_over25, ctx.odds_under25)
+        if pair:
+            if pick == "Over 2.5":
+                odds, prob = pair[0], ctx.p_over25
+            elif pick == "Under 2.5":
+                odds, prob = pair[1], ctx.p_under25
     elif market == "BTTS":
-        if pick == "Yes":
-            odds, prob = ctx.odds_btts_yes, ctx.p_btts_yes
-        elif pick == "No":
-            odds, prob = ctx.odds_btts_no, ctx.p_btts_no
+        pair = _validated_pair(ctx.odds_btts_yes, ctx.odds_btts_no)
+        if pair:
+            if pick == "Yes":
+                odds, prob = pair[0], ctx.p_btts_yes
+            elif pick == "No":
+                odds, prob = pair[1], ctx.p_btts_no
     elif market == "DC":
-        if pick == "1X":
-            odds, prob = _dc_odds([ctx.odds_home, ctx.odds_draw]), ctx.p_1x
-        elif pick == "X2":
-            odds, prob = _dc_odds([ctx.odds_draw, ctx.odds_away]), ctx.p_x2
-        elif pick == "12":
-            odds, prob = _dc_odds([ctx.odds_home, ctx.odds_away]), ctx.p_12
+        triple = _validated_1x2(ctx)
+        if triple:
+            prices, _fair = triple
+            if pick == "1X":
+                odds, prob = _dc_odds([prices[0], prices[1]]), ctx.p_1x
+            elif pick == "X2":
+                odds, prob = _dc_odds([prices[1], prices[2]]), ctx.p_x2
+            elif pick == "12":
+                odds, prob = _dc_odds([prices[0], prices[2]]), ctx.p_12
         if odds is None or odds <= 1.0:
             return None
     if odds is None or prob is None or odds <= 1.0:

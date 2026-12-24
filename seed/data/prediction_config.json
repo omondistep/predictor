@@ -1,0 +1,23 @@
+{
+  "last_retrained": null,
+  "odds_floors": {
+    "Near Certain": 1.1,
+    "High": 1.18,
+    "Medium-High": 1.28,
+    "Medium": 1.5
+  },
+  "conf_base": {
+    "Near Certain": 0.85,
+    "High": 0.78,
+    "Medium-High": 0.7,
+    "Medium": 0.62,
+    "Low": 0.52
+  },
+  "vig_haircut": 0.92,
+  "publish_every": 50,
+  "k_pseudo_count": 30,
+  "recent_fb_min_samples": 25,
+  "recent_fb_cred_k": 120.0,
+  "recent_fb_max_boost": 0.5,
+  "banker_min_pct": 0.72
+}
