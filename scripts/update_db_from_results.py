@@ -6,7 +6,7 @@ from database import get_db, _prediction_correct, _update_league_stats, _update_
 
 RESULTS_FILE = "scraped_results.json"
 
-results = json.load(open(RESULTS_FILE))
+with open(RESULTS_FILE) as f: results = json.load(f)
 print(f"Total results in file: {len(results)}", file=sys.stderr)
 
 conn = get_db()

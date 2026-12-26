@@ -2161,13 +2161,42 @@ def poisson_predict(data: dict, profile: dict, use_dixon_coles: bool = True) -> 
 # Hybrid Ensemble — combine Poisson + ML + Forebet
 # ---------------------------------------------------------------------------
 
-# Market-specific default weights based on proven track records:
-#   Forebet dominates 1X2 (90.5%), O/U (89%), BTTS (88%)
-#   We dominate DC (93.2%)
-#   Both weak on DNB (22%)
+# De-vigged 1X2 market anchor, applied only when `odds_guard` validates the
+# prices. Chronological holdout on the guard-valid subset (fit first 60%,
+# score last 40%, n=3,695 with the recalibrated model profile):
+#   0% anchor  log loss 0.9309
+#   40% anchor log loss 0.9182  (0.9608 train)
+# Monotonic on both halves; capped at 40% so the model remains the primary
+# signal and a rejected/missing price changes nothing.
+MARKET_ANCHOR_WEIGHT = 0.40
+
+# O/U 2.5 de-vigged market anchor, applied only when odds_guard validates the
+# pair. On 1,870 guard-valid rows with stored ML/Forebet O/U probabilities,
+# anchoring the re-weighted blend improved log loss on the holdout:
+#   0% anchor  log loss 0.6687
+#   40% anchor log loss 0.6628
+# Monotonic and stable across expanding chronological folds.
+OU_MARKET_ANCHOR_WEIGHT = 0.40
+
+# Market-specific default weights from chronological holdouts on stored
+# component probabilities. 1X2 and O/U were re-fitted; BTTS/DC/DNB keep their
+# legacy defaults (no stored ML BTTS/DC/DNB head to score historically).
 MARKET_WEIGHT_PROFILES = {
-    "1X2":  {"poisson": 0.40, "ml": 0.35, "forebet": 0.25},  # Forebet reduced: learn from results
-    "O/U":  {"poisson": 0.30, "ml": 0.20, "forebet": 0.50},
+    # 1X2 re-fitted chronologically on 34,705 resolved rows with stored
+    # ex-ante probabilities (fit first 60%, score last 40%):
+    #   old .425/.15/.2656   test log loss 1.0055, accuracy 50.8%
+    #   .25/.60/.15          test log loss 0.9995, accuracy 51.7%
+    # The static profiles are the measured base weights; stale
+    # component_accuracy attribution is not blended in (see ensemble_predict).
+    "1X2":  {"poisson": 0.25, "ml": 0.60, "forebet": 0.15},
+    # O/U 2.5 re-fitted on 2,678 resolved rows with stored ML and Forebet
+    # probabilities (fit first 60%, score last 40%):
+    #   ML alone     test log loss 0.6619, accuracy 61.5%
+    #   Forebet      test log loss 0.7304, accuracy 57.5%
+    #   old .30/.20/.50 gives the two a 28.6% ML share; every expanding fold
+    #   fitted an optimal ML share of 0.93-1.00.  New profile keeps Poisson at
+    #   0.30 and moves ML ahead: .30/.60/.10 (85.7% ML share among the two).
+    "O/U":  {"poisson": 0.30, "ml": 0.60, "forebet": 0.10},
     "BTTS": {"poisson": 0.25, "ml": 0.25, "forebet": 0.50},
     "DC":   {"poisson": 0.50, "ml": 0.20, "forebet": 0.30},
     "DNB":  {"poisson": 0.25, "ml": 0.25, "forebet": 0.50},
@@ -2211,47 +2240,41 @@ def ensemble_predict(
         fb_d /= fb_total
         fb_a /= fb_total
 
-    # Determine weights based on available sources
-    # Start with market-specific profiles as defaults
+    # Determine weights based on available sources.
+    # Start with the measured market profiles. `dynamic_weights` used to blend
+    # in component_accuracy, but that table attributed the *ensemble's* result
+    # to both Poisson and ML and retained stale pre-retrain ML rows (~30%
+    # accuracy), so it is no longer a base weight. Only an explicit recent-
+    # Forebet boost (set by `_apply_recent_forebet_lead` in predict.py) is
+    # honoured.
     market_defaults = MARKET_WEIGHT_PROFILES.get(market, {"poisson": 0.50, "ml": 0.20, "forebet": 0.30})
-
+    w_poisson = market_defaults["poisson"]
+    w_ml = market_defaults["ml"]
+    w_fb = market_defaults["forebet"]
     if dynamic_weights:
-        # Blend 80% dynamic (learned) + 20% market profile (proven track records)
-        blend = 0.80
-        w_poisson = dynamic_weights.get("poisson", market_defaults["poisson"]) * blend + market_defaults["poisson"] * (1 - blend)
-        w_ml = dynamic_weights.get("ml", market_defaults["ml"]) * blend + market_defaults["ml"] * (1 - blend)
-        w_fb = dynamic_weights.get("forebet", market_defaults["forebet"]) * blend + market_defaults["forebet"] * (1 - blend)
-        # Renormalize if a source is missing
-        if not ml_pred:
-            w_poisson += w_ml
-            w_ml = 0.0
-        if not has_forebet:
-            w_poisson += w_fb
-            w_fb = 0.0
-        total_w = w_poisson + w_ml + w_fb
-        if total_w > 0:
-            w_poisson /= total_w
-            w_ml /= total_w
-            w_fb /= total_w
-    else:
-        # Use market-specific default profiles
-        w_poisson = market_defaults["poisson"]
-        w_ml = market_defaults["ml"]
-        w_fb = market_defaults["forebet"]
-        # Renormalize if a source is missing
-        if not ml_pred:
-            w_poisson += w_ml
-            w_ml = 0.0
-        if not has_forebet:
-            w_poisson += w_fb
-            w_fb = 0.0
-        total_w = w_poisson + w_ml + w_fb
-        if total_w > 0:
-            w_poisson /= total_w
-            w_ml /= total_w
-            w_fb /= total_w
+        try:
+            _fb_boost = float(dynamic_weights.get("_forebet_boost_factor", 1.0))
+        except (TypeError, ValueError):
+            _fb_boost = 1.0
+        if _fb_boost > 1.0:
+            w_fb *= _fb_boost
+    # Renormalize if a source is missing
+    if not ml_pred:
+        w_poisson += w_ml
+        w_ml = 0.0
+    if not has_forebet:
+        w_poisson += w_fb
+        w_fb = 0.0
+    total_w = w_poisson + w_ml + w_fb
+    if total_w > 0:
+        w_poisson /= total_w
+        w_ml /= total_w
+        w_fb /= total_w
 
-    # Cap ML weight based on per-league accuracy (improvement 14)
+    # Damp ML only when a competition has its own statistically meaningful
+    # record (house floor 25) showing ML below Poisson. Unknown/thin leagues
+    # and the pooled "default" bucket keep full weight: the 3,155-sample
+    # default pool measures ML ahead of Poisson on both log loss and accuracy.
     ml_effective_weight = w_ml
     if ml_pred and w_ml > 0 and ml_model is not None:
         league_key = league or data.get("league", "default")
@@ -2261,24 +2284,19 @@ def ensemble_predict(
         _ml_mkt = market if market in ("1X2", "O/U", "BTTS") else "1X2"
         try:
             from database import get_ml_league_accuracy
-            ml_acc = get_ml_league_accuracy(league_key, _ml_mkt, min_samples=5)
+            ml_acc = get_ml_league_accuracy(league_key, _ml_mkt, min_samples=25)
             ml_total = ml_acc.get("ml_total", 0)
-            if ml_total >= 5 and ml_acc.get("use_ml") and league_key != "default":
-                ml_effective_weight = w_ml
-            elif ml_total >= 5:
-                # "default" is a pooled bucket of unrelated competitions, not a
-                # league — its use_ml verdict averages away per-league signal,
-                # so it earns the same damped weight as a measured loss.
-                ml_effective_weight = w_ml * 0.3  # reduce but don't kill ML
+            if ml_total >= 25 and not ml_acc.get("use_ml"):
+                ml_effective_weight = w_ml * 0.3  # measured loss, keep damping
             else:
-                # Unknown league — use ML at full weight if model is trained
                 ml_effective_weight = w_ml
         except Exception:
             ml_effective_weight = w_ml
 
-    # Hard cap: ML component at max 15% of ensemble weight until CV accuracy
-    # proves it can contribute (current ML acc is 27.9% — worse than random).
-    MAX_ML_WEIGHT = 0.15
+    # Safety cap only: current ML 1X2 holdout accuracy is 50.9% with log loss
+    # 1.010 (the strongest single component). The old 0.15 cap cited a stale
+    # "27.9% accuracy" note from a previous model.
+    MAX_ML_WEIGHT = 0.65
     if ml_effective_weight > MAX_ML_WEIGHT:
         ml_effective_weight = MAX_ML_WEIGHT
         eff_total = w_poisson + ml_effective_weight + w_fb
@@ -2329,25 +2347,39 @@ def ensemble_predict(
     p_d /= total
     p_a /= total
 
+    # Explicit market anchor: only when odds_guard validates the 1X2 prices.
+    # De-vigged market probabilities are a strong fourth signal on that
+    # subset; rejected/missing prices leave the blend untouched.
+    market_probs = None
+    try:
+        _verdict = odds_guard.validate_1x2(
+            data.get("odds_home"), data.get("odds_draw"), data.get("odds_away"),
+            data.get("forebet_home_pct"), data.get("forebet_draw_pct"),
+            data.get("forebet_away_pct"))
+        if _verdict.ok and _verdict.devig:
+            market_probs = _verdict.devig
+    except Exception:
+        market_probs = None
+    if market_probs is not None:
+        _k = MARKET_ANCHOR_WEIGHT
+        p_h = (1.0 - _k) * p_h + _k * market_probs[0]
+        p_d = (1.0 - _k) * p_d + _k * market_probs[1]
+        p_a = (1.0 - _k) * p_a + _k * market_probs[2]
+        _mkt_total = p_h + p_d + p_a
+        if _mkt_total > 0:
+            p_h /= _mkt_total
+            p_d /= _mkt_total
+            p_a /= _mkt_total
+
     # ── Per-market weight helper ──
     # The 1X2 weights above come from the `market` argument; O/U and BTTS are
     # blended with their own profile + per-league dynamic weights so the
     # O/U/BTTS rows of MARKET_WEIGHT_PROFILES are no longer dead config.
     def _market_weights(mkt: str) -> Tuple[float, float, float]:
         defaults = MARKET_WEIGHT_PROFILES[mkt]
+        # Measured profile only; component_accuracy dynamic weights are not a
+        # base weight (see the 1X2 weighting note above).
         wp, wm, wf = defaults["poisson"], defaults["ml"], defaults["forebet"]
-        dyn = None
-        if league:
-            try:
-                from database import get_dynamic_weights
-                dyn = get_dynamic_weights(league=league, market=mkt)
-            except Exception:
-                dyn = None
-        if dyn:
-            blend = 0.80
-            wp = dyn.get("poisson", wp) * blend + wp * (1 - blend)
-            wm = dyn.get("ml", wm) * blend + wm * (1 - blend)
-            wf = dyn.get("forebet", wf) * blend + wf * (1 - blend)
         if not ml_pred:
             wp += wm
             wm = 0.0
@@ -2357,15 +2389,13 @@ def ensemble_predict(
         total = wp + wm + wf
         if total > 0:
             wp, wm, wf = wp / total, wm / total, wf / total
-        # Same per-league ML cap as the 1X2 blend
+        # Same measured per-league ML damping as the 1X2 blend.
         if ml_pred and wm > 0:
             try:
                 from database import get_ml_league_accuracy
-                ml_acc = get_ml_league_accuracy(
-                    league or data.get("league", "default"), mkt, min_samples=5)
                 _lkey = league or data.get("league", "default")
-                if (ml_acc.get("ml_total", 0) >= 5
-                        and (not ml_acc.get("use_ml") or _lkey == "default")):
+                ml_acc = get_ml_league_accuracy(_lkey, mkt, min_samples=25)
+                if ml_acc.get("ml_total", 0) >= 25 and not ml_acc.get("use_ml"):
                     wm *= 0.3
                     total = wp + wm + wf
                     if total > 0:
@@ -2397,6 +2427,26 @@ def ensemble_predict(
     ou_total = p_over + p_under
     p_over /= ou_total
     p_under /= ou_total
+
+    # O/U 2.5 market anchor, only when odds_guard validates the pair.
+    # The de-vigged market is a measured fourth signal on that subset and
+    # rejected/missing prices leave the blend untouched, exactly as for 1X2.
+    ou_market = None
+    try:
+        _ou_verdict = odds_guard.validate_ou(
+            data.get("odds_over25"), data.get("odds_under25"))
+        if _ou_verdict.ok and _ou_verdict.devig:
+            ou_market = _ou_verdict.devig
+    except Exception:
+        ou_market = None
+    if ou_market is not None:
+        _k_ou = OU_MARKET_ANCHOR_WEIGHT
+        p_over = (1.0 - _k_ou) * p_over + _k_ou * float(ou_market[0])
+        p_under = (1.0 - _k_ou) * p_under + _k_ou * float(ou_market[1])
+        _ou_total = p_over + p_under
+        if _ou_total > 0:
+            p_over /= _ou_total
+            p_under /= _ou_total
 
     # Blend BTTS with BTTS profile weights (Yes/No head; Poisson-derived
     # prior from expected goals, ML head when trained, Forebet match %)
@@ -2450,7 +2500,12 @@ def ensemble_predict(
         "prediction": pred,
         "confidence": confidence,
         "max_probability": round(max_prob, 4),
-        "method": f"ensemble(mkt={market or 'default'},poisson={w_poisson:.0%},ml={w_ml:.0%},fb={w_fb:.0%})",
+        "method": (
+            f"ensemble(mkt={market or 'default'},poisson={w_poisson:.0%},"
+            f"ml={ml_effective_weight:.0%},fb={w_fb:.0%}"
+            + (f",market={MARKET_ANCHOR_WEIGHT:.0%}" if market_probs is not None else "")
+            + ")"
+        ),
         "_poisson": poisson,
         "_ml": ml_pred,
         "_forebet_home": fb_h,

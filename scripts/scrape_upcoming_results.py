@@ -111,13 +111,13 @@ def main():
 
         if (i + 1) % 10 == 0:
             print(f"  [{i+1}/{len(todo)}]", file=sys.stderr, flush=True)
-            json.dump(results, open(RESULTS_FILE, "w"), indent=2)
+            with open(RESULTS_FILE, "w") as f: json.dump(results, f, indent=2)
 
         time.sleep(DELAY)
         if (i + 1) % BATCH_SIZE == 0:
             time.sleep(BATCH_DELAY)
 
-    json.dump(results, open(RESULTS_FILE, "w"), indent=2)
+    with open(RESULTS_FILE, "w") as f: json.dump(results, f, indent=2)
     print(f"\nDone. Scraped: {scraped_count}, DB updated: {db_updated_count}, Total in file: {len(results)}", file=sys.stderr)
 
 

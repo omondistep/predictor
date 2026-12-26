@@ -24,6 +24,8 @@ import json
 import atexit
 import glob
 import subprocess
+import threading
+import signal
 import urllib.request
 import zipfile
 import io
@@ -35,6 +37,18 @@ _PROFILE_DIR = os.path.join(
 )
 
 _driver = None
+# Guards the _driver lifecycle (launch / quit / read) only; it is held for the
+# whole Chrome startup, so it must not be the same lock as _fetch_lock.
+_driver_lock = threading.Lock()
+# One WebDriver session is shared by every caller, and a WebDriver is NOT
+# thread-safe: the scraper's --workers N prefetch threads all fall back here at
+# once, and without this lock one thread's relaunch/quit killed the window
+# another thread was navigating — "no such window: target window already
+# closed" and "Connection refused" on the dead chromedriver's port, i.e. every
+# browser-fallback fetch failing and its matches printing "[Skipped — no data]".
+# Serialising the fallback costs nothing: the fast curl path stays concurrent,
+# and the browser path is only reached when Cloudflare has blocked it.
+_fetch_lock = threading.Lock()
 
 
 def _display_backend() -> str:
@@ -296,41 +310,108 @@ def _ensure_loose_version():
     sys.modules.setdefault("distutils.version", version_mod)
 
 
+def _kill_stale_profile_procs() -> None:
+    """Reap Chrome/chromedriver processes still holding our profile.
+
+    A run that dies before ``atexit`` (SIGKILL, a closed terminal, an
+    interrupted ``pr``) leaves a headed Chrome and its chromedriver on
+    ``data/browser_profile`` behind. The next launch then starts a second
+    instance on the same profile, and chromedriver can end up attached to a
+    window owned by the other instance — "no such window: target window
+    already closed" on the first attempt *and* on the relaunch, so the
+    documented "relaunch once and retry" never recovers.
+
+    Only reached with ``_driver is None`` (no session of ours is live), so
+    anything matching the profile path is a leftover, never a window we are
+    using. The binary name is checked too: a shell or editor whose command
+    line merely *mentions* the profile path must not be signalled. Linux-only:
+    on other platforms the stale Singleton files are removed as before.
+    """
+    if not sys.platform.startswith("linux"):
+        return
+
+    def _gone(pid: int) -> bool:
+        # A zombie still answers os.kill(pid, 0), so read the real state.
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[-1].split()[0] == "Z"
+        except OSError:
+            return True
+
+    def _is_browser(pid: int) -> bool:
+        try:
+            with open(f"/proc/{pid}/comm") as f:
+                comm = f.read().strip()
+        except OSError:
+            return False
+        return comm.startswith("chrome") or comm == "chromedriver"
+
+    try:
+        out = subprocess.run(["pgrep", "-f", _PROFILE_DIR],
+                             capture_output=True, text=True, timeout=10)
+        pids = [int(p) for p in out.stdout.split() if p.isdigit()]
+    except Exception:
+        return
+    pids = [p for p in pids
+            if p not in (os.getpid(), os.getppid())
+            and not _gone(p) and _is_browser(p)]
+    if not pids:
+        return
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + 3.0
+    while time.time() < deadline:
+        pids = [pid for pid in pids if not _gone(pid)]
+        if not pids:
+            return
+        time.sleep(0.2)
+    for pid in pids:  # still holding the profile: force it
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 def _launch():
     """Launch (once) the persistent headed Chrome session."""
     global _driver
-    if _driver is not None:
+    with _driver_lock:
+        if _driver is not None:
+            return _driver
+
+        _ensure_loose_version()
+        import undetected_chromedriver as uc
+
+        opts = uc.ChromeOptions()
+        opts.add_argument("--no-first-run")
+        opts.add_argument("--no-default-browser-check")
+        # Target the session's real display server. Forcing x11 on a Wayland-only
+        # session stops Chrome from starting at all.
+        backend = _display_backend()
+        if backend:
+            opts.add_argument(f"--ozone-platform={backend}")
+        opts.add_argument("--disable-gpu")
+        opts.add_argument("--disable-dev-shm-usage")
+        opts.add_argument("--start-maximized")
+
+        os.makedirs(_PROFILE_DIR, exist_ok=True)
+        _kill_stale_profile_procs()
+        for stale in glob.glob(os.path.join(_PROFILE_DIR, "Singleton*")):
+            try:
+                os.remove(stale)
+            except OSError:
+                pass
+        _driver = uc.Chrome(
+            user_data_dir=_PROFILE_DIR,
+            options=opts,
+            driver_executable_path=_ensure_chromedriver() or None,
+            browser_executable_path=_find_chrome_binary() or None,
+            headless=False,
+        )
         return _driver
-
-    _ensure_loose_version()
-    import undetected_chromedriver as uc
-
-    opts = uc.ChromeOptions()
-    opts.add_argument("--no-first-run")
-    opts.add_argument("--no-default-browser-check")
-    # Target the session's real display server. Forcing x11 on a Wayland-only
-    # session stops Chrome from starting at all.
-    backend = _display_backend()
-    if backend:
-        opts.add_argument(f"--ozone-platform={backend}")
-    opts.add_argument("--disable-gpu")
-    opts.add_argument("--disable-dev-shm-usage")
-    opts.add_argument("--start-maximized")
-
-    os.makedirs(_PROFILE_DIR, exist_ok=True)
-    for stale in glob.glob(os.path.join(_PROFILE_DIR, "Singleton*")):
-        try:
-            os.remove(stale)
-        except OSError:
-            pass
-    _driver = uc.Chrome(
-        user_data_dir=_PROFILE_DIR,
-        options=opts,
-        driver_executable_path=_ensure_chromedriver() or None,
-        browser_executable_path=_find_chrome_binary() or None,
-        headless=False,
-    )
-    return _driver
 
 
 def get_cookies() -> dict:
@@ -340,20 +421,24 @@ def get_cookies() -> dict:
     cf_clearance cookie; harvesting it lets the fast curl_cffi path reuse the
     same identity instead of re-solving the challenge per request.
     """
-    if _driver is None:
+    with _driver_lock:
+        driver = _driver
+    if driver is None:
         return {}
     try:
-        return {c["name"]: c["value"] for c in _driver.get_cookies()}
+        return {c["name"]: c["value"] for c in driver.get_cookies()}
     except Exception:
         return {}
 
 
 def get_user_agent() -> str:
     """Return the real Chrome UA so curl_cffi presents the same identity."""
-    if _driver is None:
+    with _driver_lock:
+        driver = _driver
+    if driver is None:
         return ""
     try:
-        return str(_driver.execute_script("return navigator.userAgent") or "")
+        return str(driver.execute_script("return navigator.userAgent") or "")
     except Exception:
         return ""
 
@@ -361,12 +446,13 @@ def get_user_agent() -> str:
 def shutdown():
     """Quit the persistent Chrome session (call at process exit)."""
     global _driver
-    if _driver is not None:
+    with _driver_lock:
+        driver, _driver = _driver, None
+    if driver is not None:
         try:
-            _driver.quit()
+            driver.quit()
         except Exception:
             pass
-        _driver = None
 
 
 _CHALLENGE_MARKERS = ("just a moment", "verifying you are human")
@@ -451,9 +537,18 @@ def fetch(url: str, timeout: int = 40, settle: float = 0.8) -> Result:
 
     If Chrome's session dies mid-navigation (seen sporadically on Wayland/X11
     builds), we relaunch once and retry before giving up.
+
+    The whole attempt loop runs under ``_fetch_lock``: concurrent callers (the
+    prefetch workers) must not drive the one shared session at the same time.
     """
     if not is_available():
         return Result(ok=False)
+    with _fetch_lock:
+        return _fetch_locked(url, timeout, settle)
+
+
+def _fetch_locked(url: str, timeout: int, settle: float) -> Result:
+    """Attempt loop for :func:`fetch`; the caller already holds ``_fetch_lock``."""
     for attempt in range(2):  # allow one relaunch
         try:
             driver = _launch()

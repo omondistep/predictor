@@ -808,67 +808,153 @@ def build_gate(measured: dict, min_samples: int, min_edge_pts: float,
 # Calibration curve
 # --------------------------------------------------------------------------
 
+def _norm_prob_triple(a, b, c):
+    """Normalize three probabilities, rejecting corrupt/negative values."""
+    try:
+        vals = [float(a), float(b), float(c)]
+    except (TypeError, ValueError):
+        return None
+    if any(v != v or v < 0 for v in vals):
+        return None
+    total = sum(vals)
+    if total <= 0:
+        return None
+    return [v / total for v in vals]
+
+
+def _production_1x2_blend(ph, pd, pa, mh, md, ma,
+                          fh=None, fd=None, fa=None,
+                          oh=None, od=None, oa=None):
+    """Rebuild the production 1X2 ensemble for one resolved row.
+
+    Mirrors ``ml_model.ensemble_predict``: the measured market profile
+    (Poisson / ML / Forebet) followed by a 40% anchor on the de-vigged 1X2
+    price only when ``odds_guard`` validates it.  Per-league damping needs
+    the live accuracy table and is not reconstructable historically; the
+    static profile + anchor are what score almost every row.
+    """
+    ps = _norm_prob_triple(ph, pd, pa)
+    ms = _norm_prob_triple(mh, md, ma)
+    if ps is None or ms is None:
+        return None
+    try:
+        sp = float(ph) + float(pd) + float(pa)
+        sm = float(mh) + float(md) + float(ma)
+    except (TypeError, ValueError):
+        return None
+    # Guard against unnormalised stored triples, as the old curve did.
+    if not (0.9 <= sp <= 1.1) or not (0.9 <= sm <= 1.1):
+        return None
+
+    try:
+        from ml_model import MARKET_ANCHOR_WEIGHT, MARKET_WEIGHT_PROFILES
+        prof = MARKET_WEIGHT_PROFILES.get("1X2", {})
+        wp = float(prof.get("poisson", 0.25))
+        wm = float(prof.get("ml", 0.60))
+        wf = float(prof.get("forebet", 0.15))
+        anchor = float(MARKET_ANCHOR_WEIGHT)
+    except Exception:
+        wp, wm, wf, anchor = 0.25, 0.60, 0.15, 0.40
+
+    fs = None
+    if fh is not None and fd is not None and fa is not None:
+        try:
+            fvals = [float(fh), float(fd), float(fa)]
+        except (TypeError, ValueError):
+            fvals = []
+        fsum = sum(fvals)
+        if fsum > 0:
+            fs = [v / fsum for v in fvals]
+    if fs is None:
+        wp += wf
+        wf = 0.0
+
+    tw = wp + wm + wf
+    if tw <= 0:
+        return None
+    q = [(wp * ps[i] + wm * ms[i] + (wf * fs[i] if fs is not None else 0.0)) / tw
+         for i in range(3)]
+
+    if oh is not None and od is not None and oa is not None:
+        try:
+            verdict = odds_guard.validate_1x2(oh, od, oa, fh, fd, fa)
+        except Exception:
+            verdict = None
+        if verdict is not None and verdict.ok and verdict.devig:
+            fair = verdict.devig
+            q = [(1.0 - anchor) * q[i] + anchor * float(fair[i])
+                 for i in range(3)]
+            tq = sum(q)
+            if tq > 0:
+                q = [v / tq for v in q]
+    return q
+
+
 def calibration(conn: sqlite3.Connection) -> dict:
     """Reliability curve of the model's own stated probability vs realised.
 
-    Two sources are averaged into the "stated" number the reports display:
-    the Poisson and ML components, which is what the ensemble blends.  The
-    result is the shrinkage factor applied to every displayed probability.
+    Measured against the *production* 1X2 ensemble (measured profile +
+    Forebet + guard-validated market anchor), not a Poisson/ML average that
+    ignores two of the blend's inputs.  Each bucket's ``stated`` is the mean
+    probability the model actually stated for its top pick — using the
+    bucket's upper bound (0.5 for every pick in 0.4–0.5) overstated stated
+    probability by ~5 points and flipped the measured sign of the
+    calibration gap.  The curve's multiplier is applied to displayed
+    probabilities by ``reliable_report.calibrated``.
     """
     rows = conn.execute("""
         SELECT actual_home_goals hg, actual_away_goals ag,
                poisson_prob_home ph, poisson_prob_draw pd, poisson_prob_away pa,
-               ml_prob_home mh, ml_prob_draw md, ml_prob_away ma
+               ml_prob_home mh, ml_prob_draw md, ml_prob_away ma,
+               forebet_home_pct fh, forebet_draw_pct fd, forebet_away_pct fa,
+               odds_home oh, odds_draw od, odds_away oa
         FROM matches
         WHERE actual_home_goals IS NOT NULL
           AND poisson_prob_home IS NOT NULL AND ml_prob_home IS NOT NULL
     """).fetchall()
 
-    buckets = defaultdict(lambda: {"n": 0, "hit": 0})
+    buckets = defaultdict(lambda: {"n": 0, "hit": 0, "stated_sum": 0.0})
+    total_n = total_hit = 0
+    total_stated = 0.0
     for r in rows:
-        ph, pd_, pa = r["ph"], r["pd"], r["pa"]
-        mh, md, ma = r["mh"], r["md"], r["ma"]
-        if None in (ph, pd_, pa, mh, md, ma):
+        q = _production_1x2_blend(
+            r["ph"], r["pd"], r["pa"], r["mh"], r["md"], r["ma"],
+            r["fh"], r["fd"], r["fa"], r["oh"], r["od"], r["oa"])
+        if q is None:
             continue
-        sp = ph + pd_ + pa
-        sm = mh + md + ma
-        if not (0.9 <= sp <= 1.1) or not (0.9 <= sm <= 1.1):
-            continue
-        ps = [0.5 * (ph / sp) + 0.5 * (mh / sm),
-              0.5 * (pd_ / sp) + 0.5 * (md / sm),
-              0.5 * (pa / sp) + 0.5 * (ma / sm)]
-        total = sum(ps)
-        if total <= 0:
-            continue
-        ps = [p / total for p in ps]
         actual = 0 if r["hg"] > r["ag"] else (2 if r["hg"] < r["ag"] else 1)
-        top = max(range(3), key=lambda i: ps[i])
-        b = min(int(ps[top] * 10), 9)
-        buckets[b]["n"] += 1
-        buckets[b]["hit"] += 1 if top == actual else 0
+        top = max(range(3), key=lambda i: q[i])
+        stated = q[top]
+        hit = 1 if top == actual else 0
+        b = min(int(stated * 10), 9)
+        z = buckets[b]
+        z["n"] += 1
+        z["hit"] += hit
+        z["stated_sum"] += stated
+        total_n += 1
+        total_hit += hit
+        total_stated += stated
 
     curve = []
-    tw = th = 0
     for b in sorted(buckets):
-        n, h = buckets[b]["n"], buckets[b]["hit"]
+        z = buckets[b]
+        n = z["n"]
         if n < 100:
             continue
-        stated = (b + 1) / 10.0
-        realised = h / n
+        stated = z["stated_sum"] / n
+        realised = z["hit"] / n
         curve.append({
             "bucket": f"{b/10:.1f}-{(b+1)/10:.1f}",
             "n": n, "stated": round(stated, 3), "realised": round(realised, 3),
             "gap": round(realised - stated, 3),
             "multiplier": round(realised / stated, 3) if stated else 1.0,
         })
-        tw += n
-        th += n * realised
 
-    overall_stated = sum(c["stated"] * c["n"] for c in curve) / tw if tw else 0.0
-    overall_realised = th / tw if tw else 0.0
+    overall_stated = total_stated / total_n if total_n else 0.0
+    overall_realised = total_hit / total_n if total_n else 0.0
     return {
         "curve": curve,
-        "n": tw,
+        "n": total_n,
         "mean_stated": round(overall_stated, 4),
         "mean_realised": round(overall_realised, 4),
         "global_multiplier": round(overall_realised / overall_stated, 4)

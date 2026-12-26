@@ -217,6 +217,34 @@ Draw n=689 +9.2% (the last drawn from the odds-valid subset, which AGENTS
 flags as biased). The measured hit-rate gate — a bucket beating *its own base
 rate* — remains the only number the history itself supports.
 
+### Variance picks: priced at market, or a pick'em
+
+The 25/12 live-slate half-time grading (n=6, hypothesis-generating only) split
+cleanly on two shapes. **Wins** were mismatches the whole market saw: a large
+expectation/table gap, both models agreeing at high magnitude, short odds
+(1.18/1.33). **Losses** were efficient-market coin flips: model prob ≈ the
+de-vigged price (no informational disagreement), thin 1X2 margin or level
+expected goals with a live draw (p_draw ≥ ~0.20), and several picks ran
+against the table.
+
+`synthesis.fair_prob_for()` now returns the de-vigged market probability per
+candidate (1X2/DC/DNB via `odds_guard` fair probs, O/U and BTTS via the
+two-way devig, Forebet percentages as the no-odds fallback). Inside
+`synthesize()` two flags fire:
+
+- **`no_edge`** — `|model_prob − fair_prob| < 0.05` with model_prob < 0.72
+  (heavy favourites are exempt: tracking a short price is expected, not
+  remarkable). Costs 0.04 decision value.
+- **`pickem`** — p_draw ≥ 0.20 and (1X2 margin < 0.12 or |exp_h − exp_a| <
+  0.45); side picks in 1X2/DC/DNB lose 10% of decision value. Draw picks are
+  exempt — the draw *is* the pick'em outcome.
+
+Both flags annotate the candidate reason (`[variance pick: ...]`). When the
+primary carries **both**, `predict.py` steps confidence down one level and
+marks `_variance_pick`; `red_flags.detect_red_flags` also emits a high-sev
+"No edge vs market" flag on the primary when model ≈ fair price (<60% prob).
+The bettor agent treats doubly-flagged legs as PASS absent independent edge.
+
 ### The ledger key includes the market
 
 A bucket is `"<market>|<selection>|<confidence>"` — `1X2|Home win|Medium-High`,

@@ -57,7 +57,7 @@ def scrape_one(url: str) -> dict | None:
 
 
 def main():
-    urls = open(URLS_FILE).read().strip().splitlines()
+    with open(URLS_FILE) as f: urls = f.read().strip().splitlines()
     print(f"Total URLs: {len(urls)}", file=sys.stderr)
 
     # Load existing results if resuming
@@ -82,13 +82,13 @@ def main():
 
         if (i + 1) % 10 == 0:
             print(f"  [{i+1}/{len(todo)}]", file=sys.stderr, flush=True)
-            json.dump(results, open(RESULTS_FILE, "w"), indent=2)
+            with open(RESULTS_FILE, "w") as f: json.dump(results, f, indent=2)
 
         time.sleep(DELAY)
         if (i + 1) % BATCH_SIZE == 0:
             time.sleep(BATCH_DELAY)
 
-    json.dump(results, open(RESULTS_FILE, "w"), indent=2)
+    with open(RESULTS_FILE, "w") as f: json.dump(results, f, indent=2)
     print(f"\nDone. Scraped {len(results)} results.", file=sys.stderr)
 
 if __name__ == "__main__":

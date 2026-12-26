@@ -422,6 +422,41 @@ def main():
             log(f"  Updated weights for {result['leagues_updated']} leagues")
         except Exception as e:
             log(f"  Weight retraining skipped: {e}")
+
+        # ── Rebuild reliability ledger so the gate uses fresh results ──
+        log("Rebuilding reliability ledger...")
+        try:
+            import subprocess, os
+            r = subprocess.run(
+                [sys.executable, "scripts/audit_reliability.py"],
+                cwd=os.path.dirname(os.path.abspath(__file__)),
+                capture_output=True, text=True, timeout=300,
+            )
+            if r.returncode == 0:
+                log("  Reliability ledger rebuilt")
+            else:
+                err = (r.stderr or r.stdout or "").strip()[-200:]
+                log(f"  Ledger rebuild failed: {err}")
+        except Exception as e:
+            log(f"  Ledger rebuild skipped: {e}")
+
+        # ── Settle priced Kelly-log rows now that results landed ──
+        log("Settling Kelly log...")
+        try:
+            import subprocess, os
+            r = subprocess.run(
+                [sys.executable, "scripts/bettor.py", "settle"],
+                cwd=os.path.dirname(os.path.abspath(__file__)),
+                capture_output=True, text=True, timeout=300,
+            )
+            if r.returncode == 0:
+                tail = (r.stdout or "").strip().splitlines()
+                log(f"  Kelly settle: {tail[-1] if tail else 'ok'}")
+            else:
+                err = (r.stderr or r.stdout or "").strip()[-200:]
+                log(f"  Kelly settle failed: {err}")
+        except Exception as e:
+            log(f"  Kelly settle skipped: {e}")
     else:
         log("No new results found.")
 

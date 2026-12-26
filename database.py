@@ -502,6 +502,20 @@ def _migrate(conn):
                 pass  # Column already exists
 
 
+def canonical_forebet_url(url: str | None) -> str:
+    """Strip URL fragment (#google_vignette), query string, and trailing slash."""
+    if not url:
+        return ""
+    return str(url).split("#", 1)[0].split("?", 1)[0].rstrip("/")
+
+
+def forebet_match_id(url: str | None) -> str | None:
+    """Return the trailing Forebet numeric match id from a URL, if present."""
+    clean = canonical_forebet_url(url)
+    m = re.search(r"-(\d+)$", clean)
+    return m.group(1) if m else None
+
+
 def save_prediction(data: dict) -> int:
     """Save a prediction to the database. Returns match ID."""
     conn = get_db()
@@ -520,13 +534,34 @@ def save_prediction(data: dict) -> int:
         data.setdefault("ml_margin", abs(mh - ma))
     for k, v in defaults.items():
         data.setdefault(k, v)
-    # Reuse the existing row id for the same Forebet URL so re-running a link
-    # updates the prior record instead of inserting a duplicate (this keeps
-    # match ids stable for report de-duplication and prevents DB bloat).
+    # Canonicalize URL (strip #google_vignette / ?query / trailing slash) and
+    # reuse the existing row id for the same URL or trailing Forebet match id
+    # so slug variants (e.g. -lib- vs -(lib)-) update instead of duplicating.
+    raw_url = data.get("forebet_url")
+    clean_url = canonical_forebet_url(raw_url)
+    if raw_url is not None:
+        data["forebet_url"] = clean_url
     existing = conn.execute(
-        "SELECT id FROM matches WHERE forebet_url = ?", (data.get("forebet_url"),)
-    ).fetchone()
-    data["id"] = existing[0] if existing else None
+        "SELECT id, forebet_url FROM matches WHERE forebet_url = ?", (clean_url,)
+    ).fetchone() if clean_url else None
+    if not existing and clean_url:
+        fid = forebet_match_id(clean_url)
+        if fid:
+            for row in conn.execute(
+                "SELECT id, forebet_url FROM matches WHERE forebet_url LIKE ? ORDER BY id ASC",
+                (f"%-{fid}%",),
+            ):
+                if forebet_match_id(row[1]) == fid:
+                    existing = row
+                    break
+    if existing:
+        data["id"] = existing[0]
+        # Keep existing canonical slug to avoid churning UNIQUE URLs; only
+        # replace if the stored URL itself carried a fragment or query string.
+        if existing[1] and canonical_forebet_url(existing[1]) == existing[1]:
+            data["forebet_url"] = existing[1]
+    else:
+        data["id"] = None
     conn.execute("""
         INSERT OR REPLACE INTO matches (
             id, forebet_url, home_team, away_team, league,
@@ -1373,6 +1408,8 @@ def pick_base_rate(base_rates: dict, market: str, pick: str) -> float:
 def save_match_context(data: dict) -> None:
     """Upsert match context row. Keyed by forebet_url + match_id."""
     conn = get_db()
+    if data.get("forebet_url") is not None:
+        data["forebet_url"] = canonical_forebet_url(data.get("forebet_url"))
     # Check if context already exists for this URL
     existing = conn.execute(
         "SELECT id FROM match_context WHERE forebet_url = ?",

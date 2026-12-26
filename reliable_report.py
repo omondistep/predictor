@@ -821,6 +821,66 @@ def _fair_prob(prices, verdict, market: str, pick: str) -> Optional[float]:
     return float(verdict.devig[idx])
 
 
+def _draw_prob(res: dict) -> Optional[float]:
+    """Best available draw probability for the fixture."""
+    for k in ("_p_draw", "p_draw"):
+        v = res.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0:
+            return float(v)
+    triple = res.get("_poisson_probs")
+    if triple and len(triple) == 3:
+        try:
+            h, d, a = (float(x) for x in triple)
+        except (TypeError, ValueError):
+            h = d = a = 0.0
+        s = h + d + a
+        if s > 0:
+            return d / s
+    ph = _match_prob(res, "Home win")
+    pa = _match_prob(res, "Away win")
+    if isinstance(ph, (int, float)) and isinstance(pa, (int, float)):
+        d = 1.0 - float(ph) - float(pa)
+        if 0.0 <= d <= 1.0:
+            return d
+    return None
+
+
+def _draw_risk_dc_swap(best: dict, positive: list, res: dict) -> dict:
+    """Prefer DC over an outright 1X2 side when draw risk is high.
+
+    2026-12-24 slate: 12/19 1X2 misses were draws on a 40%-draw day; every one
+    would have been saved by the matching DC (1X for Home, X2 for Away) while
+    wrong-side misses stay misses. Swap only when draw probability is elevated
+    (same >=0.30 threshold as predict._cap_conf_for_draw_risk) and the DC
+    candidate is in the same or better tier with positive EV.
+    """
+    if not isinstance(best, dict):
+        return best
+    if best.get("market") != "1X2" or best.get("pick") not in ("Home win", "Away win"):
+        return best
+    p_draw = _draw_prob(res)
+    if p_draw is None or p_draw < 0.30:
+        return best
+    dc_pick = "1X" if best["pick"] == "Home win" else "X2"
+    dc = next((e for e in positive
+               if e.get("market") == "DC" and e.get("pick") == dc_pick), None)
+    if dc is None:
+        return best
+    # When EV is being ranked, only swap to a DC that also has positive EV.
+    if isinstance(best.get("ev_pct"), (int, float)):
+        if not isinstance(dc.get("ev_pct"), (int, float)) or dc["ev_pct"] <= 0:
+            return best
+    if _TIER_RANK.get(dc.get("tier"), 0) < _TIER_RANK.get(best.get("tier"), 0):
+        return best
+    dc = dict(dc)
+    note = f"draw risk {p_draw:.0%} — DC preferred over outright {best['pick']}"
+    dc["note"] = (dc.get("note") + "; " + note) if dc.get("note") else note
+    ranked_by = best.get("ranked_by") or "EV"
+    dc["ranked_by"] = ranked_by + "+draw-risk-DC"
+    dc["_draw_risk_swapped_from"] = best.get("pick")
+    return dc
+
+
 def best_candidate(res: dict, ledger: Optional[dict],
                    primary: Optional[tuple] = None) -> Optional[dict]:
     """The best bet on this fixture across **every** market.
@@ -936,7 +996,7 @@ def best_candidate(res: dict, ledger: Optional[dict],
                 if abs(entry["price_edge_pct"]) > MODEL_MARKET_GAP_PTS:
                     entry["gap_warning"] = (
                         f"model {_pct(entry['shown_prob'])} vs market {_pct(fair)} "
-                        f"({_signed(entry['price_edge_pct'], 0)}pt) — gaps this wide "
+                        f"({entry['price_edge_pct']:+.0f}pt) — gaps this wide "
                         "have measured as model error, not edge")
         entries.append(entry)
 
@@ -959,6 +1019,7 @@ def best_candidate(res: dict, ledger: Optional[dict],
             pool = [e for e in positive if _TIER_RANK[e["tier"]] == top]
             best = max(pool, key=lambda e: (e["ev_pct"], e["shrunk_rate"] or 0.0))
             best["ranked_by"] = "EV"
+            best = _draw_risk_dc_swap(best, positive, res)
             return best
         # Nothing on this fixture prices positive.  Rank the least-bad
         # candidate so the cell can still show what was available, but flag
@@ -988,6 +1049,7 @@ def best_candidate(res: dict, ledger: Optional[dict],
                                         e["lift_pts"] if e["lift_pts"] is not None else -99.0,
                                         e["shrunk_rate"] or 0.0))
     best["ranked_by"] = "model lift"
+    best = _draw_risk_dc_swap(best, measured, res)
     if not best["note"] and rejected:
         best["note"] = "stored prices failed odds_guard — not priced"
     return best
@@ -1011,6 +1073,23 @@ def _fixture_id(home: str, away: str, kickoff: str) -> Optional[str]:
     if not h or not a or h == "?" or a == "?":
         return None
     return "|".join([h, a, (kickoff or "").strip()])
+
+
+def _ht_confidence(res: dict) -> str:
+    """Confidence label of this fixture's half-time (1H) pick, if it has one.
+
+    The synthesis shortlist carries the 1H candidate when the model led with
+    it; the ML analysis list is the fallback, since that is where the
+    secondary markets live when the shortlist did not rank them.
+    """
+    for src in (res.get("all_picks") or [],
+                (res.get("_ml_analysis") or {}).get("all_picks") or [],
+                res.get("_synthesis_ranked") or []):
+        hit = next((p for p in src
+                    if p.get("market") == "1H" and p.get("confidence")), None)
+        if hit is not None:
+            return str(hit["confidence"])
+    return ""
 
 
 def build_rows(results: Iterable[dict], ledger: Optional[dict]) -> List[dict]:
@@ -1102,9 +1181,17 @@ def build_rows(results: Iterable[dict], ledger: Optional[dict]) -> List[dict]:
             "warnings": [_flag_text(f) for f in (res.get("_warnings") or [])],
             "best": best,
             "alternatives": alternatives[:3],
+            # Report filters: the league's 7d rating (the same rule the
+            # --hot-leagues slate filter uses) and this fixture's 1H pick
+            # confidence, both compared against the primary pick's confidence.
+            "hot_7d": str(((res.get("league_recent") or {}).get("rating"))
+                          or "unknown"),
+            "conf_1h": _ht_confidence(res),
             # Expected goals data from the database
-            "home_xg": res.get("home_squad_xg") or res.get("home_xg_proxy") or res.get("_exp_goals", [None, None])[0],
-            "away_xg": res.get("away_squad_xg") or res.get("away_xg_proxy") or None,
+            "home_xg": (res.get("home_squad_xg") or res.get("home_xg_proxy")
+                        or ((res.get("_exp_goals") or (None, None))[0])),
+            "away_xg": (res.get("away_squad_xg") or res.get("away_xg_proxy")
+                        or ((res.get("_exp_goals") or (None, None))[1])),
         })
     order = {TIER_RELIABLE: 0, TIER_WATCH: 1, TIER_HELD: 2}
     rows.sort(key=lambda r: (order[r["tier"]],
@@ -1171,6 +1258,10 @@ border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:.85rem;outli
 
 def _pct(x: Optional[float], digits: int = 1) -> str:
     return "—" if x is None else f"{x*100:.{digits}f}%"
+
+
+def _xg(x: Optional[float], digits: int = 2) -> str:
+    return "—" if x is None else f"{x:.{digits}f}"
 
 
 def _pts(x: Optional[float]) -> str:
@@ -1519,6 +1610,14 @@ def _filter_bar(rows: List[dict]) -> str:
         '<option value="">Model prob: Any</option>'
         '<option value="40">≥ 40%</option><option value="50">≥ 50%</option>'
         '<option value="60">≥ 60%</option><option value="70">≥ 70%</option></select>'
+        f'<select id="pkHot" style="{sel}">'
+        '<option value="">League form (7d): Any</option>'
+        '<option value="hotwarm">Hot or warm</option>'
+        '<option value="hot">Hot only</option>'
+        '<option value="cold">Cold or unknown</option></select>'
+        f'<select id="pkHTFT" style="{sel}">'
+        '<option value="">1H + FT conf: Any</option>'
+        '<option value="both">Both at Medium-High or above</option></select>'
         '<span class="count" id="pkCount"></span>'
         '</div>'
     )
@@ -1537,6 +1636,7 @@ const pkEls = {
   conf: document.getElementById('pkConf'), market: document.getElementById('pkMarket'),
   side: document.getElementById('pkSide'), league: document.getElementById('pkLeague'),
   edge: document.getElementById('pkEdge'), prob: document.getElementById('pkProb'),
+  hot: document.getElementById('pkHot'), htft: document.getElementById('pkHTFT'),
   count: document.getElementById('pkCount'),
 };
 function pkSideHit(p, sl) {
@@ -1579,6 +1679,20 @@ function pkApply() {
     if (show && pkEls.prob.value) {
       const p = parseFloat(d.prob);
       if (isNaN(p) || p < parseFloat(pkEls.prob.value)) show = false;
+    }
+    // League (7d) form — the same rating the card view's badge and the
+    // --hot-leagues slate filter use.
+    if (show && pkEls.hot.value) {
+      const rating = d.hot || 'unknown';
+      if (pkEls.hot.value === 'hotwarm' && rating !== 'hot' && rating !== 'warm') show = false;
+      else if (pkEls.hot.value === 'hot' && rating !== 'hot') show = false;
+      else if (pkEls.hot.value === 'cold' && (rating === 'hot' || rating === 'warm')) show = false;
+    }
+    // 1H + full-time confidence: both of the fixture's picks must clear Medium-High
+    if (show && pkEls.htft.value) {
+      const ftRank = PK_RANK[d.conf];
+      const htRank = PK_RANK[d.conf1h];
+      if (ftRank === undefined || htRank === undefined || ftRank > 2 || htRank > 2) show = false;
     }
     tr.style.display = show ? '' : 'none';
     if (show) visible++;
@@ -1654,6 +1768,8 @@ def _table(rows: List[dict], compact: bool = False) -> str:
             f' data-league="{e(str(r.get("league") or ""))}"'
             f' data-pick="{e(r["pick"] or "")}"'
             f' data-best-pick="{e(_best_pick)}"'
+            f' data-hot="{e(str(r.get("hot_7d") or "unknown"))}"'
+            f' data-conf-1h="{e(str(r.get("conf_1h") or ""))}"'
             f' data-above-base="{_above}" data-edge="{_edge}" data-prob="{_prob}"')
         out.append(
             f"<tr{attrs}><td><b>{e(r['home'])}</b> v {e(r['away'])}"
@@ -1668,8 +1784,8 @@ def _table(rows: List[dict], compact: bool = False) -> str:
             f"<td class='mono'>{_pts(v['edge_pts'])}</td>"
             f"<td><span class='badge {badge}'>{r['tier']}</span>"
             f"<div class='tiny muted'>{e(v['reason'])}</div></td>"
-            f"<td class='mono'>{_pct(r.get('home_xg'))}</td>"
-            f"<td class='mono'>{_pct(r.get('away_xg'))}</td>"
+            f"<td class='mono'>{_xg(r.get('home_xg'))}</td>"
+            f"<td class='mono'>{_xg(r.get('away_xg'))}</td>"
             f"{'<td>' + notes + '</td>' if not compact else ''}</tr>")
     out.append("</table>")
     return "".join(out)
@@ -1753,7 +1869,8 @@ def slip_path_for(picks_path: Path) -> Path:
 
 def write_report(results: Iterable[dict], out_path: Path, label: str = "run",
                  source: str = "", show_held: bool = True,
-                 auto_rebuild: bool = True, stamp: bool = True) -> Path:
+                 auto_rebuild: bool = True, stamp: bool = True,
+                 card_path: Optional[Path] = None) -> Path:
     """Build the ledger if needed, classify the results, write the HTML.
 
     ``results`` is the list of prediction dicts the pipeline already produces.
@@ -1784,7 +1901,8 @@ def write_report(results: Iterable[dict], out_path: Path, label: str = "run",
     out_path.write_text(render_html(rows, ledger, {
         "label": label, "source": source, "show_held": show_held,
     }))
-    write_slip(rows, slip_path_for(out_path), stamp=False, picks_path=out_path)
+    write_slip(rows, slip_path_for(out_path), stamp=False, picks_path=out_path,
+               card_path=card_path)
     return out_path
 
 
@@ -1955,7 +2073,8 @@ __TABLE__
 
 
 def write_slip(rows: List[dict], out_path: Path, stamp: bool = True,
-               picks_path: Optional[Path] = None) -> Path:
+               picks_path: Optional[Path] = None,
+               card_path: Optional[Path] = None) -> Path:
     """Write the timestamped consensus slip for this run (beside the picks report).
 
     A row qualifies when it is RELIABLE tier, has a best bet that is not
@@ -2073,7 +2192,7 @@ def write_slip(rows: List[dict], out_path: Path, stamp: bool = True,
         out = out_path
     out.parent.mkdir(parents=True, exist_ok=True)
     source_name = (picks_path or out_path).name
-    card = latest_stamp(out_path.parent, "latest") or out_path.parent / "latest.html"
+    card = card_path or latest_stamp(out_path.parent, "latest") or out_path.parent / "latest.html"
     out.write_text(
         SLIP_HTML
         .replace("__TABLE__", table)

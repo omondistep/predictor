@@ -766,41 +766,36 @@ def get_profile(league_key: str) -> dict:
 
 
 # Runtime config helpers (prediction_config.json)
-def _rec_min():
+def _load_prediction_config() -> dict:
     import json
     from pathlib import Path
     try:
-        cfg = json.loads(
-            Path(__file__).parent / "seed" / "data" / "prediction_config.json"
+        return json.loads(
+            (Path(__file__).parent / "seed" / "data" / "prediction_config.json")
             .read_text()
         )
-        return cfg.get("recent_fb_min_samples", _def_rec_min)
     except Exception:
-        return _def_rec_min
+        return {}
+
+
+def _rec_min():
+    return _load_prediction_config().get("recent_fb_min_samples", _def_rec_min)
 
 def _rec_k():
-    import json
-    from pathlib import Path
-    try:
-        cfg = json.loads(
-            Path(__file__).parent / "seed" / "data" / "prediction_config.json"
-            .read_text()
-        )
-        return cfg.get("recent_fb_cred_k", _def_rec_k)
-    except Exception:
-        return _def_rec_k
+    return _load_prediction_config().get("recent_fb_cred_k", _def_rec_k)
 
 def _rec_boost():
-    import json
-    from pathlib import Path
-    try:
-        cfg = json.loads(
-            Path(__file__).parent / "seed" / "data" / "prediction_config.json"
-            .read_text()
-        )
-        return cfg.get("recent_fb_max_boost", _def_rec_boost)
-    except Exception:
-        return _def_rec_boost
+    return _load_prediction_config().get("recent_fb_max_boost", _def_rec_boost)
+
+
+_def_odds_floors = {"Near Certain": 1.10, "High": 1.18,
+                    "Medium-High": 1.28, "Medium": 1.50}
+
+
+def _odds_floors():
+    return _load_prediction_config().get("odds_floors", _def_odds_floors)
+
+
 CONF_RANK = {"Near Certain": 0, "High": 1, "Medium-High": 2, "Medium": 3, "Low": 4}
 CONF_LABELS = ["Near Certain", "High", "Medium-High", "Medium", "Low"]
 
@@ -850,16 +845,7 @@ _def_banker_min_pct = 0.72
 
 
 def _banker_min_pct():
-    import json
-    from pathlib import Path
-    try:
-        cfg = json.loads(
-            Path(__file__).parent / "seed" / "data" / "prediction_config.json"
-            .read_text()
-        )
-        return cfg.get("banker_min_pct", _def_banker_min_pct)
-    except Exception:
-        return _def_banker_min_pct
+    return _load_prediction_config().get("banker_min_pct", _def_banker_min_pct)
 
 def _get_league_difficulty(league: str) -> dict:
     """Difficulty of one exact competition, judged against its own base rates.
@@ -3223,14 +3209,8 @@ def analyze_ml_only(data: dict, main_btts_yes: float = None,
         _adj_reasons.append(_vhh)
         _adj_fired = True
 
-    # ── Role-weighted injury adjustment ──
-    exp_h, exp_a, _inj = _injury_goal_adjustment(data, exp_h, exp_a)
-    if _inj:
-        _adj_reasons.append(_inj)
-        _adj_fired = True
-
     # Re-derive 1X2 from the adjusted goals and blend gently with the ML probs;
-    # without this the H2H/injury signals could never move the primary pick.
+    # without this the H2H signal could never move the primary pick.
     if _adj_fired:
         _ph2 = prob_home_win(exp_h, exp_a)
         _pd2 = prob_draw(exp_h, exp_a)
@@ -4781,24 +4761,7 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
         return None
 
     # Minimum odds floor by confidence level — prevents value destruction
-    # ODDS_FLOORS (minimum fair odds per confidence) loaded from
-# data/prediction_config.json at runtime; defaults match original values.
-_def_odds_floors = {"Near Certain": 1.10, "High": 1.18,
-                    "Medium-High": 1.28, "Medium": 1.50}
-
-
-def _odds_floors():
-    import json
-    from pathlib import Path
-    try:
-        cfg = json.loads(
-            Path(__file__).parent / "seed" / "data" / "prediction_config.json"
-            .read_text()
-        )
-        return cfg.get("odds_floors", _def_odds_floors)
-    except Exception:
-        return _def_odds_floors
-
+    # ODDS_FLOORS is loaded from seed/data/prediction_config.json via _odds_floors().
     def _value_adjust(conf: str, market: str, pick: str):
         """Return adjusted confidence or None to skip the pick based on odds value."""
         po = _pick_odds(market, pick)
@@ -5294,19 +5257,17 @@ def _odds_floors():
             _h1_conf = "Medium"
     if _h1_conf in ("Near Certain", "High"):
         _h1_conf = "Medium-High"
-    # 1H is back in the candidate list. It was quarantined here (capped to
-    # Low, which keeps it out of the list entirely) while every 1H bucket sat
-    # under the ledger's min_samples floor. Restored on request: the market is
-    # scored against the half-time score, and `reliable_report` still labels
-    # each 1H bucket HELD until the HT backfill gives it >= min_samples, so
-    # the gated report continues to show rather than recommend these picks.
+    # Always emit a 1H (first-half 3-way) pick so every match shows a
+    # half-time prediction. Confidence stays honest (Draw is hard-capped to
+    # Low; edges below the Medium threshold remain Low) — the reliable report
+    # still labels 1H buckets HELD until the HT backfill gives them >=
+    # min_samples, so gated outputs won't promote weak 1H picks.
     # Measured on the 192 1H rows that carry HT scores: 40.6% against a
     # 41.1% HT-Draw base — at base rate, not above it.
-    if _h1_conf != "Low":
-        add("1H", _h1_pick_v, _h1_conf,
-            f"first-half model {_h1_prob:.0%} vs {_h1_second:.0%} "
-            f"(1H exp {_h1_exp_h:.2f}-{_h1_exp_a:.2f})",
-            model_prob=_h1_prob)
+    add("1H", _h1_pick_v, _h1_conf,
+        f"first-half model {_h1_prob:.0%} vs {_h1_second:.0%} "
+        f"(1H exp {_h1_exp_h:.2f}-{_h1_exp_a:.2f}, conf: {_h1_conf})",
+        model_prob=_h1_prob)
 
     # ── O/U Multi-threshold (model-driven) — 0.5 is too trivial to include ──
     # ML ensemble O/U probability (for 2.5 threshold) — used as blending signal.
@@ -5793,6 +5754,35 @@ def _odds_floors():
     primary = _apply_ml_side_override(primary, candidates, reasoning, add,
                                       _ml_from_ensemble)
     primary = _demote_unmeasured_primary(primary, candidates, reasoning)
+
+    # ── Variance-pick annotation ──
+    # Synthesis flags picks decided by variance rather than edge: a near
+    # pick'em match (thin margin, live draw) and/or a price that sits on the
+    # de-vigged market (no model-market disagreement). When the primary
+    # carries both, step confidence down one level — these are the profiles
+    # that produced the live-slate half-time losses.
+    _pc = primary.get("components") or {}
+    if _pc.get("no_edge") or _pc.get("pickem"):
+        _vbits = []
+        if _pc.get("pickem"):
+            _vbits.append("near pick'em (thin margin, live draw risk)")
+        if _pc.get("no_edge"):
+            _vbits.append("priced at market — no model edge")
+        reasoning.append(
+            f"⚠ Variance pick: {primary.get('market')}: {primary.get('pick')} "
+            f"— {'; '.join(_vbits)}")
+        if _pc.get("no_edge") and _pc.get("pickem") \
+                and primary.get("confidence") not in (None, "Low"):
+            _step_down = {"Near Certain": "High", "High": "Medium-High",
+                          "Medium-High": "Medium", "Medium": "Low"}
+            _new_conf = _step_down.get(primary.get("confidence"))
+            if _new_conf and CONF_RANK.get(_new_conf, 99) > CONF_RANK.get(
+                    primary.get("confidence"), 99):
+                reasoning.append(
+                    f"⚠ Confidence {primary['confidence']} → {_new_conf} "
+                    f"(market-priced pick'em — variance, not edge)")
+                primary["confidence"] = _new_conf
+                primary["_variance_pick"] = True
 
     # ── Disagreement veto (1X2) ──
     # When BOTH the ML-only panel and Forebet pick a different 1X2 direction,
@@ -6389,6 +6379,25 @@ def _compact_match_lines(r, index):
     if kelly_pct > 0:
         pick_line += f" • Kelly: {kelly_pct:.1f}% ({_kelly_interpretation(kelly_pct)})"
     lines.append(("pick", pick_line))
+
+    ht_pick = next((p for p in (r.get("all_picks") or []) if p.get("market") == "1H"), None)
+    if ht_pick:
+        ht_line = f"Half-time (1H): {ht_pick['pick']} • {ht_pick.get('confidence', 'Low')}"
+        _ht_mp = ht_pick.get("model_prob")
+        if _ht_mp:
+            ht_line += f" • {_ht_mp:.0%}"
+        _ht_reason = ht_pick.get("reason", "")
+        _ht_m = re.search(r'\(1H exp ([\d.]+)-([\d.]+)\)', _ht_reason)
+        if _ht_m:
+            _h1eh, _h1ea = float(_ht_m.group(1)), float(_ht_m.group(2))
+            ht_line += f" • exp {_h1eh:.1f}-{_h1ea:.1f}"
+            _h1s_h = max(0, min(5, round(_h1eh)))
+            _h1s_a = max(0, min(5, round(_h1ea)))
+            _ft_score = r.get("score_lean")
+            ht_line += f" • 1H {_h1s_h}-{_h1s_a}"
+            if _ft_score:
+                ht_line += f" / FT {_ft_score}"
+        lines.append(("pick", ht_line))
     return lines
 
 
@@ -6480,16 +6489,16 @@ _def_publish_every = 50
 
 
 def _publish_every():
-    import json
-    from pathlib import Path
-    try:
-        cfg = json.loads(
-            Path(__file__).parent / "seed" / "data" / "prediction_config.json"
-            .read_text()
-        )
-        return cfg.get("publish_every", _def_publish_every)
-    except Exception:
-        return _def_publish_every
+    return _load_prediction_config().get("publish_every", _def_publish_every)
+
+
+_def_conf_base = {"Near Certain": 0.85, "High": 0.78,
+                  "Medium-High": 0.70, "Medium": 0.62, "Low": 0.52}
+
+
+def _conf_base():
+    """Per-confidence base rates, loaded from prediction_config.json."""
+    return _load_prediction_config().get("conf_base", _def_conf_base)
 
 
 def _write_html(results, all_urls, compare_forebet, high_only,
@@ -6510,6 +6519,19 @@ def _write_html(results, all_urls, compare_forebet, high_only,
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
     now_file = datetime.now().strftime("%Y%m%d_%H%M%S")
     filtered = [r for r in results if r["confidence"] in ("Near Certain", "High")] if high_only else results
+    # Deduplicate by trailing Forebet match id so URL variants (e.g.
+    # -lib- vs -(lib)- or #google_vignette) never render duplicate cards.
+    from database import forebet_match_id as _fid_fn
+    _seen_fids = set()
+    _deduped = []
+    for _r in filtered:
+        _fid = _fid_fn(_r.get("forebet_url") or _r.get("url"))
+        if _fid:
+            if _fid in _seen_fids:
+                continue
+            _seen_fids.add(_fid)
+        _deduped.append(_r)
+    filtered = _deduped
 
     # ── Live historical hit-rate per confidence tier ──
     # Powers the Banker report's probability-of-success estimate (a match's
@@ -6805,8 +6827,8 @@ def _write_html(results, all_urls, compare_forebet, high_only,
                 label = default_star if is_default else ""
                 agreed_rows += (f'<tr {row_style}><td>{mkt}</td><td>{label}{pick}</td>'
                                 f'<td>{fp["model_prob"]:.0%}</td><td>{mp["model_prob"]:.0%}</td>'
-                                f'<td style="color:#22c55e;font-weight:600">{avg:.0%}</td></tr>')
-            html += (f'<div style="font-weight:700;color:#86efac;margin-bottom:4px;">'
+                                f'<td style="color:#93c5fd;font-weight:600">{avg:.0%}</td></tr>')
+            html += (f'<div style="font-weight:700;color:#93c5fd;margin-bottom:4px;">'
                      f'🤝 Consensus picks (both ≥69.5%)</div>'
                      f'<table style="width:100%;font-size:0.9em;">'
                      f'<tr><th>Mkt</th><th>Pick</th><th>FB</th><th>ML</th><th>Avg</th></tr>'
@@ -6842,7 +6864,7 @@ def _write_html(results, all_urls, compare_forebet, high_only,
         if not html:
             return ""
         return (f'<div style="margin-top:10px;padding:8px 10px;'
-                f'background:rgba(34,197,94,0.06);border:1px solid rgba(34,197,94,0.2);'
+                f'background:rgba(59,130,246,0.06);border:1px solid rgba(59,130,246,0.25);'
                 f'border-radius:6px;font-size:0.82em;">{html}</div>')
 
     # ── Report filters: yellow-border (default pick) and consensus↔best ──
@@ -6942,8 +6964,8 @@ def _write_html(results, all_urls, compare_forebet, high_only,
                 f'{k.split("|", 1)[0]} <strong>{k.split("|", 1)[1]}</strong>'
                 f' (FB {d["fb"][k]:.0%} · ML {d["ml"][k]:.0%})'
                 for k in d["shared"])
-            return (f'<div style="background:rgba(34,197,94,0.14);'
-                    f'border:1px solid #22c55e;color:#86efac;padding:6px 10px;'
+            return (f'<div style="background:rgba(59,130,246,0.14);'
+                    f'border:1px solid #3b82f6;color:#93c5fd;padding:6px 10px;'
                     f'border-radius:6px;font-size:0.82rem;margin-bottom:8px;'
                     f'font-weight:700;">🔥 BOTH models &gt;80% on the same '
                     f'outcome: {cols}</div>')
@@ -6971,25 +6993,7 @@ def _write_html(results, all_urls, compare_forebet, high_only,
     # confidence tier's LIVE calibrated accuracy, uplifted by independent,
     # historically-validated confirmations (dual-model >80%, consensus/best,
     # Forebet agreement, positive Kelly edge).
-    # CONF_BASE is loaded from data/prediction_config.json at runtime;
-# the default below matches the original hardcoded values.
-_def_conf_base = {"Near Certain": 0.85, "High": 0.78,
-                  "Medium-High": 0.70, "Medium": 0.62, "Low": 0.52}
-
-
-def _conf_base():
-    """Per-confidence base rates, loaded from prediction_config.json."""
-    import json
-    from pathlib import Path
-    try:
-        cfg = json.loads(
-            Path(__file__).parent / "seed" / "data" / "prediction_config.json"
-            .read_text()
-        )
-        return cfg.get("conf_base", _def_conf_base)
-    except Exception:
-        return _def_conf_base
-
+    # CONF_BASE is loaded from seed/data/prediction_config.json via _conf_base().
     def _banker_eval(r):
         """Estimated success probability for the default pick, else None when
         the pick is too weak to bank on."""
@@ -7153,10 +7157,12 @@ def _conf_base():
             vr = p.get("value_ratio")
             vr_s = f" ({vr:.2f})" if vr else ""
 
-            # Color highlighting for pick based on confidence
+            # Color highlighting for pick based on confidence (matches _c() badges)
             _conf = p.get("confidence", "")
-            if _conf == "High":
+            if _conf == "Near Certain":
                 _pick_bg = "rgba(34,197,94,0.15)"  # green
+            elif _conf == "High":
+                _pick_bg = "rgba(59,130,246,0.15)"  # blue
             elif _conf == "Medium-High":
                 _pick_bg = "rgba(234,179,8,0.15)"  # yellow
             elif _conf == "Medium":
@@ -7212,8 +7218,11 @@ def _conf_base():
             else:
                 _pick_label = p['pick']
                 _row_style = 'style="opacity:0.72;"'
+            _conf_s = p.get("confidence", "")
+            _conf_color = _c(_conf_s)
             picks_rows += (f"<tr {_row_style}><td>{p['market']}</td>"
                            f"<td style='background:{_pick_bg};border-radius:4px;padding:2px 6px'>{_pick_label}</td>"
+                           f"<td style='color:{_conf_color};font-weight:600'>{_conf_s}</td>"
                            f"<td>{mp_s}</td><td>{_dv_s}</td>{result_cell}</tr>\n")
 
         reason_html = ""
@@ -7279,15 +7288,20 @@ def _conf_base():
                              for mk, mv in _fb.get("markets", {}).items())
             _lead = None
             _lead_text = ""
+            _is_thin = _fb_ov["total"] < 25
+            _cmp_measured = (not _is_thin and _ov.get("total", 0) >= 25)
             if _ov.get("total", 0) > 0:
                 _lead = _fb_ov["pct"] - _ov["pct"]
-                _lead_text = f' &middot; {_lead:+.0f}pt vs model'
-            _thin = " (thin)" if _fb_ov["total"] < 25 else ""
-            _fb_color = ("#86efac" if _lead is not None and _lead > 1 else
-                         "#fca5a5" if _lead is not None and _lead < -1 else "#cbd5e1")
+                _lead_color = ("#86efac" if _cmp_measured and _lead > 1 else
+                               "#fca5a5" if _cmp_measured and _lead < -1 else "")
+                if _lead_color:
+                    _lead_text = f' &middot; <span style="color:{_lead_color};">{_lead:+.0f}pt vs model</span>'
+                else:
+                    _lead_text = f' &middot; {_lead:+.0f}pt vs model'
+            _thin = " (thin)" if _is_thin else ""
             _banner_bits.append(
                 f'<span class="summary-segment" data-source="forebet-calls" '
-                f'style="color:{_fb_color};background:rgba(59,130,246,0.12);padding:2px 8px;border-radius:4px;">'
+                f'style="color:#cbd5e1;background:rgba(59,130,246,0.12);padding:2px 8px;border-radius:4px;">'
                 f'Forebet calls (7d): '
                 f'<strong>{_fb_ov["pct"]:.0f}%</strong> ({_fb_ov["correct"]}/{_fb_ov["total"]})'
                 f'{_fb_mk}{_lead_text}{_thin}</span>')
@@ -7358,9 +7372,27 @@ def _conf_base():
                 _mp_s = f'{p["model_prob"]:.0%}' if p.get("model_prob") else ""
                 _dv_s = f'{p.get("decision_value",0):.2f}' if p.get("decision_value") else ""
                 _res_s = _pick_result(p, r) if has_result_h else ""
-                _ml_picks_html += f'<tr><td>{p["market"]}</td><td>{p["pick"]}</td><td>{_mp_s}</td><td>{_dv_s}</td>{_res_s}</tr>\n'
+                _conf_s = p.get("confidence", "")
+                _conf_color = _c(_conf_s)
+                _ml_picks_html += (f'<tr><td>{p["market"]}</td><td>{p["pick"]}</td>'
+                                   f'<td style="color:{_conf_color};font-weight:600">{_conf_s}</td>'
+                                   f'<td>{_mp_s}</td><td>{_dv_s}</td>{_res_s}</tr>\n')
 
-        rows.append(f"""<div class="card" data-match-id="{r.get('match_id', '')}" data-exp-home="{exp_home}" data-exp-away="{exp_away}" data-exp-total="{exp_total}" data-market="{r['market']}" data-pick="{r['pick']}" data-date="{r.get('date', '')}" data-time="{r.get('time', '')}" data-above-base="{_above_base}" data-base-edge="{_base_edge}" data-draw-risk="{1 if r.get('_draw_risk_capped') else 0}" data-p-draw="{r.get('_p_draw', '')}" data-conf="{r['confidence']}" data-league="{str(r.get('league', '')).replace('"', '')}" style="border-left: 4px solid {_c(r['confidence'])};">
+        # Two report filters ride on attributes the card already knows: the
+        # league's 7d hot/warm/cold rating (same rule as --hot-leagues) and
+        # this fixture's 1H pick confidence (compared against the primary
+        # pick's confidence, both required to clear Medium-High).
+        _hot_7d = str((r.get("league_recent") or {}).get("rating") or "unknown")
+        _conf_1h = ""
+        for _src in (r.get("all_picks") or [],
+                     (r.get("_ml_analysis") or {}).get("all_picks") or [],
+                     r.get("_synthesis_ranked") or []):
+            _conf_1h = next((str(p.get("confidence") or "") for p in _src
+                             if p.get("market") == "1H" and p.get("confidence")), "")
+            if _conf_1h:
+                break
+
+        rows.append(f"""<div class="card" data-match-id="{r.get('match_id', '')}" data-exp-home="{exp_home}" data-exp-away="{exp_away}" data-exp-total="{exp_total}" data-market="{r['market']}" data-pick="{r['pick']}" data-date="{r.get('date', '')}" data-time="{r.get('time', '')}" data-above-base="{_above_base}" data-base-edge="{_base_edge}" data-draw-risk="{1 if r.get('_draw_risk_capped') else 0}" data-p-draw="{r.get('_p_draw', '')}" data-conf="{r['confidence']}" data-hot="{_hot_7d}" data-conf-1h="{_conf_1h}" data-league="{str(r.get('league', '')).replace('"', '')}" style="border-left: 4px solid {_c(r['confidence'])};">
 <div class="card-header">
   <span class="teams">{r['home']} vs {r['away']}</span>
   <span class="conf-badge" style="background:{_c(r['confidence'])}">{_star(r['confidence'])} {r['confidence']}</span>
@@ -7417,7 +7449,7 @@ def _conf_base():
 <div style="color:#94a3b8;font-size:0.82em;margin-bottom:6px;">Exp: {exp_str} &middot; Kelly: {r.get('kelly_stake', 0)*100:.1f}%</div>
 {f"<div style='font-size:0.78em;color:{'#10b981' if r.get('kelly_stake',0)*100>=3.5 else '#f59e0b' if r.get('kelly_stake',0)*100>=1.5 else '#64748b'};margin-bottom:6px;font-style:italic;'>{_kelly_interpretation(r.get('kelly_stake',0)*100)}</div>" if r.get('kelly_stake',0) > 0 else ""}
 {reason_html}
-{("<table><tr><th>Market</th><th>Pick</th><th>Prob</th><th>Score</th>" + ("<th>Result</th>" if has_result_h else "") + "</tr>" + picks_rows + "</table>") if picks_rows else ""}
+{("<table><tr><th>Market</th><th>Pick</th><th>Conf</th><th>Prob</th><th>Score</th>" + ("<th>Result</th>" if has_result_h else "") + "</tr>" + picks_rows + "</table>") if picks_rows else ""}
 {("<div style='margin-top:8px;padding:6px 10px;background:rgba(99,102,241,0.1);border-radius:6px;font-size:0.82em;'><strong>Best alt:</strong> <span style='color:" + _c(r.get('_backup', {}).get('confidence', 'Low')) + "'>" + r['_backup']['market'] + ": " + r['_backup']['pick'] + " (" + r['_backup']['confidence'] + ")</span></div>") if r.get('_backup') else ""}
 </div>''')}
 {("".join(f'''<div class="model-panel model-ml">
@@ -7436,7 +7468,7 @@ def _conf_base():
 </table>
 {"".join(f'<div class="synthform-line" style="margin:8px 0;padding:6px 10px;font-size:0.82em;">✦ {_highlight_exp(l.replace("⟁SYNTHFORM⟁", "", 1).strip())}</div>' if l.startswith("⟁SYNTHFORM⟁") else f'<div style="font-size:0.82em;margin:4px 0;{_ml_reason_style(l)}">{_highlight_exp(l)}</div>' if l.strip() and not l.startswith("──") else "" for l in r["_ml_analysis"].get("reasoning", []))}
 <table style="font-size:0.85em;width:100%;">
-  <tr><th>Market</th><th>Pick</th><th>Prob</th><th>Score</th>{"<th>Res</th>" if has_result_h else ""}</tr>
+  <tr><th>Market</th><th>Pick</th><th>Conf</th><th>Prob</th><th>Score</th>{"<th>Res</th>" if has_result_h else ""}</tr>
   {_ml_picks_html}
 </table>
 </div>''')) if _ml else ""}
@@ -7583,6 +7615,16 @@ select {{ cursor:pointer; }}
   <option value="capped">Confidence capped only</option>
   <option value="clear">Not draw-risk capped</option>
 </select>
+<select id="filterHot" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
+  <option value="">League form (7d): Any</option>
+  <option value="hotwarm">Hot or warm</option>
+  <option value="hot">Hot only</option>
+  <option value="cold">Cold or unknown</option>
+</select>
+<select id="filter1HFT" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
+  <option value="">1H + FT conf: Any</option>
+  <option value="both">Both at Medium-High or above</option>
+</select>
 <select id="filterDate" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
   <option value="">Date: Any</option>
   {"".join(f'<option value="{d}">{d}</option>' for d in sorted(set(r.get("date", "") for r in filtered if r.get("date"))))}
@@ -7609,6 +7651,8 @@ const filterTicket = document.getElementById('filterTicket');
 const filterLeague = document.getElementById('filterLeague');
 const filterEdge = document.getElementById('filterEdge');
 const filterDrawRisk = document.getElementById('filterDrawRisk');
+const filterHot = document.getElementById('filterHot');
+const filter1HFT = document.getElementById('filter1HFT');
 const filterDate = document.getElementById('filterDate');
 const filterTime = document.getElementById('filterTime');
 const matchCount = document.getElementById('matchCount');
@@ -7630,6 +7674,8 @@ function applyFilters() {{
   const league = filterLeague.value;
   const edge = filterEdge.value;
   const drawRisk = filterDrawRisk.value;
+  const hot = filterHot.value;
+  const htft = filter1HFT.value;
   const date = filterDate.value;
   const timeSlot = filterTime.value;
   let visible = 0;
@@ -7695,6 +7741,19 @@ function applyFilters() {{
       if (drawRisk === 'capped' && !capped) show = false;
       else if (drawRisk === 'clear' && capped) show = false;
     }}
+    // League (7d) form filter — the same rating the --hot-leagues slate uses
+    if (show && hot) {{
+      const rating = card.dataset.hot || 'unknown';
+      if (hot === 'hotwarm' && rating !== 'hot' && rating !== 'warm') show = false;
+      else if (hot === 'hot' && rating !== 'hot') show = false;
+      else if (hot === 'cold' && (rating === 'hot' || rating === 'warm')) show = false;
+    }}
+    // 1H + full-time confidence: both of the fixture's picks must clear Medium-High
+    if (show && htft) {{
+      const ftRank = CONF_RANK[card.dataset.conf];
+      const htRank = CONF_RANK[card.dataset.conf1h];
+      if (ftRank === undefined || htRank === undefined || ftRank > 2 || htRank > 2) show = false;
+    }}
     // Date filter
     if (show && date) {{
       if (card.dataset.date !== date) show = false;
@@ -7718,7 +7777,7 @@ function applyFilters() {{
   if (matchCount) matchCount.textContent = visible + ' / ' + cards.length;
 }}
 
-[searchInput, filterExp, filterSide, filterConf, filterMarket, filterTicket, filterLeague, filterEdge, filterDrawRisk, filterDate, filterTime].forEach(el => {{
+[searchInput, filterExp, filterSide, filterConf, filterMarket, filterTicket, filterLeague, filterEdge, filterDrawRisk, filterHot, filter1HFT, filterDate, filterTime].forEach(el => {{
   if (el) el.addEventListener(el.tagName === 'INPUT' ? 'input' : 'change', applyFilters);
 }});
 const detailsToggle = document.getElementById('toggleDetails');
@@ -7753,13 +7812,15 @@ applyFilters();
     # is the one that states how often the selections it recommends have
     # actually landed. See reliable_report.py.
     picks_path = None
+    _planned_card_path = _save_to if _save_to else (stamped_path(pred_dir / "latest.html") if _primary else None)
     n_rel = 0
     try:
         import reliable_report as _rr
         picks_path = _rr.write_report(
             results, pred_dir / "picks.html",
             label=_title_suffix.strip(" ()—-") or "run",
-            source=f"{len(results)} matches")
+            source=f"{len(results)} matches",
+            card_path=_planned_card_path)
         rows = _rr.build_rows(results, _rr.load_ledger())
         n_rel = sum(1 for r in rows if r["tier"] == _rr.TIER_RELIABLE)
         log(f"Reliable picks report: {picks_path.resolve()} "
@@ -7839,7 +7900,7 @@ applyFilters();
         if _save_to:
             card_path = _save_to
         else:
-            card_path = stamped_path(pred_dir / "latest.html")
+            card_path = _planned_card_path or stamped_path(pred_dir / "latest.html")
             card_path.write_text(html)
             log(f"Card report: {card_path.resolve()}")
 
@@ -9000,11 +9061,25 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
     if not urls:
         return
 
-    # Filter to only /football/matches/ URLs (skip /previews/)
-    match_urls = [u for u in urls if "/football/matches/" in u]
-    skipped = len(urls) - len(match_urls)
+    # Filter to only /football/matches/ URLs (skip /previews/), strip
+    # fragments/queries (#google_vignette), and deduplicate by Forebet match id.
+    from database import canonical_forebet_url as _canon_url, forebet_match_id as _fid_fn
+    raw_match_urls = [u for u in urls if "/football/matches/" in u]
+    skipped = len(urls) - len(raw_match_urls)
     if skipped:
         log(f"[Skipped {skipped} preview/other URLs — only match pages used]")
+    match_urls = []
+    _seen_url_keys = set()
+    for _u in raw_match_urls:
+        _cu = _canon_url(_u)
+        _key = _fid_fn(_cu) or _cu
+        if _key in _seen_url_keys:
+            continue
+        _seen_url_keys.add(_key)
+        match_urls.append(_cu)
+    dup_urls = len(raw_match_urls) - len(match_urls)
+    if dup_urls:
+        log(f"[Skipped {dup_urls} duplicate match URL(s) by Forebet match id]")
 
     log(f"Processing {len(match_urls)} Forebet match links...\n")
 
@@ -9024,7 +9099,7 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
     else:
         log("  No injury data available")
 
-    BATCH_SIZE = PUBLISH_EVERY  # flush HTML every N matches
+    BATCH_SIZE = _publish_every()  # flush HTML every N matches
     results = []
     batch_num = 0          # how many batches flushed so far
     _pred_dir = Path(__file__).parent / "predictions"
@@ -9149,6 +9224,11 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
             pred = _run_pipeline(data, use_ml=True, verbose=show_reasoning)
         else:
             pred = analyze_from_data(data, use_ml=use_ml)
+
+        # Skip if analysis produced no prediction (e.g. thin data, unresolvable market)
+        if not pred:
+            log("  [Skipped — no prediction produced]")
+            continue
 
         # ── Minimum odds check for primary pick (improvement 12) ──
         min_odds = 1.10
@@ -9477,6 +9557,19 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
         json.dump(results, indent=2, ensure_ascii=False, fp=sys.stdout)
         return
 
+    # ── Handle empty results: all fixtures skipped or already played ──
+    if not results:
+        if single_link:
+            log("  [Single link: no prediction produced]")
+            report_path, yellow_path, consistent_path, high80_path, banker_path = None, None, None, None, None
+        else:
+            log(f"\n⚠ All {len(results)} fixtures in {links_path} have already been "
+                f"played — these are finished matches, not upcoming ones.")
+            if not json_out:
+                log("  Nothing here is bettable. Refresh the slate:")
+                log(f"    pr --today            (or drop --no-refresh on this command)")
+        return
+    
     # ── Always generate HTML ──
     # Single-link searches write a home-team-named report and must NOT clobber
     # latest_<timestamp>.html (which holds the multi-link run).
@@ -9810,7 +9903,7 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
         _tw = _three_way_1x2(r)
         if _tw["fb"]:
             if _tw["all_agree"]:
-                pick_line += (f" • \033[32mForebet agrees — all three: "
+                pick_line += (f" • \033[36mForebet agrees — all three: "
                               f"{_1X2_SHORT[_tw['fb']]} ✓\033[0m")
             elif _tw["models_agree"]:
                 pick_line += (f" • \033[33mPoisson + ML: {_1X2_SHORT[_tw['poisson']]} · "
@@ -9824,6 +9917,26 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
             pick_line += f" • Kelly: {kelly_pct:.1f}% ({_kelly_interpretation(kelly_pct)})"
         print(pick_line)
 
+        ht_pick = next((p for p in (r.get("all_picks") or []) if p.get("market") == "1H"), None)
+        if ht_pick:
+            _ht_conf = ht_pick.get("confidence", "Low")
+            ht_line = f"Half-time (1H): \033[1m{ht_pick['pick']}\033[0m • {_ht_conf}"
+            _ht_mp = ht_pick.get("model_prob")
+            if _ht_mp:
+                ht_line += f" • {_ht_mp:.0%}"
+            _ht_reason = ht_pick.get("reason", "")
+            _ht_m = re.search(r'\(1H exp ([\d.]+)-([\d.]+)\)', _ht_reason)
+            if _ht_m:
+                _h1eh, _h1ea = float(_ht_m.group(1)), float(_ht_m.group(2))
+                ht_line += f" • exp {_h1eh:.1f}-{_h1ea:.1f}"
+                _h1s_h = max(0, min(5, round(_h1eh)))
+                _h1s_a = max(0, min(5, round(_h1ea)))
+                _ft_score = r.get("score_lean")
+                ht_line += f" • 1H {_h1s_h}-{_h1s_a}"
+                if _ft_score:
+                    ht_line += f" / FT {_ft_score}"
+            print(ht_line)
+
         # Line 4: HTML path
         if report_path:
             print(f"→ {report_path}")
@@ -9832,20 +9945,21 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
     # ── Hot leagues summary ──
     hot_count = len([r for r in results if r.get("league_recent", {}).get("rating") == "hot"])
     if hot_count:
-        # Deduplicate by league prefix
+        # Deduplicate by exact normalized competition key (not country word)
+        import league_stats as _ls_hot
         hot_leagues = {}
         for r in results:
             lr = r.get("league_recent", {})
             if lr.get("rating") == "hot":
                 league = r.get("league", "")
-                prefix = league.split()[0] if league.split() else league
-                if prefix not in hot_leagues:
-                    hot_leagues[prefix] = lr
+                lkey = _ls_hot.league_key(league) or league
+                if lkey not in hot_leagues:
+                    hot_leagues[lkey] = (league or lkey, lr)
         print(f"\n\033[1;32m🔥 Hot Leagues (7d): {hot_count} matches from {len(hot_leagues)} leagues\033[0m")
-        for prefix, lr in sorted(hot_leagues.items(), key=lambda x: x[1]["overall"]["pct"], reverse=True):
+        for _lkey, (lname, lr) in sorted(hot_leagues.items(), key=lambda x: x[1][1]["overall"]["pct"], reverse=True):
             ov = lr["overall"]
             mk_parts = " | ".join(f"{mk} {mv['pct']:.0f}%" for mk, mv in lr.get("markets", {}).items())
-            print(f"  \033[32m{prefix:5s}\033[0m {ov['pct']:5.1f}% ({ov['correct']}/{ov['total']})  {mk_parts}")
+            print(f"  \033[32m{lname}\033[0m {ov['pct']:5.1f}% ({ov['correct']}/{ov['total']})  {mk_parts}")
 
     # Schedule retrain ~18h after games finish
     if preds_made > 0:

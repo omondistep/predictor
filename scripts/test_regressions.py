@@ -401,6 +401,59 @@ class TestThreeWay1X2Indicator(unittest.TestCase):
         self.assertIn('data-source="agreement"', src)
         self.assertIn('data-1x2-agreement="{_agree_state}"', src)
 
+    def test_forebet_calls_banner_never_tints_thin_or_low_rate_green(self):
+        """A thin Forebet lead over a cold model must stay neutral, not green;
+        when both sides reach n>=25, only the `vs model` delta is colored."""
+        import predict as P
+
+        def _render(fb_n, fb_c, mod_n, mod_c):
+            fb_pct = round(100.0 * fb_c / fb_n, 1)
+            mod_pct = round(100.0 * mod_c / mod_n, 1)
+            row = {
+                "home": "Alpha", "away": "Beta", "league": "Test League",
+                "date": "2026-12-23", "time": "22:00",
+                "url": "https://example.test/match",
+                "confidence": "Medium", "market": "1X2", "pick": "Home win",
+                "all_picks": [{"market": "1X2", "pick": "Home win",
+                               "model_prob": 0.60, "confidence": "Medium"}],
+                "_exp_goals": (1.8, 1.1),
+                "league_recent": {
+                    "overall": {"total": mod_n, "correct": mod_c, "pct": mod_pct},
+                    "rating": "cold",
+                    "markets": {},
+                    "forebet": {
+                        "measured": True,
+                        "overall": {"total": fb_n, "correct": fb_c, "pct": fb_pct},
+                        "markets": {},
+                    },
+                },
+            }
+            with tempfile.TemporaryDirectory() as td:
+                out = P._write_html([row], [row["url"]], False, False,
+                                    _save_to=Path(td) / "card.html")
+                html = out.read_text()
+            m = re.search(r'<span class="summary-segment" data-source="forebet-calls".*?</span>(?:</span>)?', html)
+            self.assertIsNotNone(m)
+            return m.group(0)
+
+        # Thin sample: Forebet 36% (4/11) vs model 20% (2/10) -> neutral everywhere
+        thin_seg = _render(11, 4, 10, 2)
+        self.assertIn("style=\"color:#cbd5e1;", thin_seg)
+        self.assertNotIn("#86efac", thin_seg)
+        self.assertNotIn("#fca5a5", thin_seg)
+        self.assertIn("(thin)", thin_seg)
+
+        # Measured on both sides (n>=25): segment stays neutral, only delta is green
+        meas_seg = _render(30, 11, 30, 6)
+        self.assertIn("style=\"color:#cbd5e1;", meas_seg)
+        self.assertIn('<span style="color:#86efac;">+17pt vs model</span>', meas_seg)
+        self.assertNotIn("(thin)", meas_seg)
+
+        # One side thin (model n=10 < 25): still neutral
+        half_thin = _render(30, 11, 10, 2)
+        self.assertIn("style=\"color:#cbd5e1;", half_thin)
+        self.assertNotIn("#86efac", half_thin)
+
     def test_card_report_renders_ml_panel_without_undefined_local(self):
         """The card view must not depend on a local removed with the old badge.
 
@@ -2099,7 +2152,7 @@ class TestLatestStakingFilter(unittest.TestCase):
     @staticmethod
     def _run():
         root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        return open(os.path.join(root, "predict.py"), encoding="utf-8").read()
+        with open(os.path.join(root, "predict.py"), encoding="utf-8") as f: return f.read()
 
     def test_toolbar_has_stakeable_selector_and_js_uses_dataset(self):
         src = self._run()
@@ -2107,7 +2160,8 @@ class TestLatestStakingFilter(unittest.TestCase):
         self.assertIn("card.dataset.ticket", src)
         self.assertIn("[searchInput, filterExp, filterSide, filterConf, "
                       "filterMarket, filterTicket, filterLeague, filterEdge, "
-                      "filterDrawRisk, filterDate, filterTime]", src)
+                      "filterDrawRisk, filterHot, filter1HFT, "
+                      "filterDate, filterTime]", src)
 
     def test_card_html_is_annotated_from_one_bettor_build(self):
         src = self._run()
@@ -2699,6 +2753,134 @@ class TestReportFileProvenance(unittest.TestCase):
             for p in old.values():
                 self.assertIn(p.name, idx)
             self.assertNotIn("20260202_020202", idx)
+
+
+class TestReportFiltersHotAndHTFT(unittest.TestCase):
+    """The two report filters: league (7d) form and 1H + FT confidence.
+
+    Both are attribute-driven, so the row data and the control wiring must
+    agree: a select with no matching ``data-*`` attribute silently filters
+    every row out (or none), and the card view and the gated report must
+    expose the same two controls.
+    """
+
+    RESULT = {
+        "pick": "Home win", "market": "1X2", "confidence": "High",
+        "home": "A", "away": "B", "league": "Testland",
+        "date": "2026-12-12 12:00", "_exp_goals": (1.2, 1.0),
+        "forebet_url": "x-1",
+        "league_recent": {"rating": "hot",
+                          "overall": {"total": 5, "correct": 4}},
+        "all_picks": [
+            {"market": "1X2", "pick": "Home win", "confidence": "High",
+             "model_prob": 0.55},
+            {"market": "1H", "pick": "Home win", "confidence": "Medium-High",
+             "model_prob": 0.50},
+        ],
+    }
+
+    def test_rows_carry_rating_and_ht_confidence(self):
+        import reliable_report as R
+        rows = R.build_rows([dict(self.RESULT)], R.load_ledger())
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["hot_7d"], "hot")
+        self.assertEqual(rows[0]["conf_1h"], "Medium-High")
+
+    def test_unmeasured_fixture_defaults_are_safe(self):
+        # No league_recent and no 1H candidate must degrade to "unknown" / "",
+        # which the JS treats as "not hot" and "does not clear Medium-High" —
+        # never to a value that passes the filter by accident.
+        import reliable_report as R
+        res = {k: v for k, v in self.RESULT.items()
+               if k not in ("league_recent", "all_picks")}
+        rows = R.build_rows([res], R.load_ledger())
+        self.assertEqual(rows[0]["hot_7d"], "unknown")
+        self.assertEqual(rows[0]["conf_1h"], "")
+
+    def test_report_exposes_both_controls_and_row_attributes(self):
+        import reliable_report as R
+        with tempfile.TemporaryDirectory() as td:
+            path = R.write_report([dict(self.RESULT)], Path(td) / "picks.html",
+                                  auto_rebuild=False, stamp=False)
+            html = Path(path).read_text()
+        self.assertIn('id="pkHot"', html)
+        self.assertIn('id="pkHTFT"', html)
+        self.assertIn('data-hot="hot"', html)
+        self.assertIn('data-conf-1h="Medium-High"', html)
+        self.assertIn("pkEls.hot.value", html)
+        self.assertIn("pkEls.htft.value", html)
+
+    def test_card_view_carries_the_same_two_controls(self):
+        # The card view is rendered by predict._write_html; assert the wiring
+        # is present rather than invoking the whole render path.
+        import inspect
+        import predict as P
+        src = inspect.getsource(P._write_html)
+        self.assertIn('data-hot="', src)
+        self.assertIn('data-conf-1h="', src)
+        self.assertIn('id="filterHot"', src)
+        self.assertIn('id="filter1HFT"', src)
+        # The controls must be read, added to the listener list, and applied.
+        self.assertIn("card.dataset.hot", src)
+        self.assertIn("card.dataset.conf1h", src)
+        self.assertIn("filterHot, filter1HFT", src)
+
+    def test_both_filters_rank_confidence_ordinally(self):
+        # "Medium-High or above" is rank <= 2 on both the FT and the 1H pick;
+        # a text compare would let "Medium" through and drop "Near Certain".
+        import inspect
+        import predict as P
+        card_src = inspect.getsource(P._write_html)
+        self.assertIn("ftRank > 2 || htRank > 2", card_src)
+        import reliable_report as R
+        self.assertIn("ftRank > 2 || htRank > 2", R._PICKS_FILTER_JS)
+
+
+class TestIdenticalOddsFlagWording(unittest.TestCase):
+    """The identical-odds flag must say whose price it is and when it was read.
+
+    Forebet itself publishes the duplicated pair (the raw page and other
+    odds aggregators show the same triple), so the flag is not a parse
+    artifact; the stored price is a snapshot that Forebet corrects before
+    kickoff.  The message must not read as if our analysis invented the
+    repeated odds.
+    """
+
+    def _flags_for(self, odds, **extra):
+        import red_flags
+        data = {
+            "odds_home": odds[0], "odds_draw": odds[1], "odds_away": odds[2],
+            "home_games_played": 20, "away_games_played": 20,
+            "home_avg_goals_for": 1.4, "home_avg_goals_against": 1.2,
+            "away_avg_goals_for": 1.3, "away_avg_goals_against": 1.1,
+        }
+        data.update(extra)
+        return [f for f in red_flags.detect_red_flags(data)
+                if f["msg"].startswith("Identical odds")]
+
+    def test_equal_home_draw_flag_names_forebet_and_stamp(self):
+        flags = self._flags_for((3.4, 3.4, 1.9))
+        self.assertEqual(len(flags), 1)
+        self.assertIn("Identical odds on home/draw (3.4/3.4/1.9)", flags[0]["msg"])
+        self.assertIn("Forebet's own published price", flags[0]["msg"])
+        self.assertIn("snapshot, not a parse error", flags[0]["msg"])
+        self.assertIn("re-check live odds", flags[0]["msg"])
+        self.assertRegex(flags[0]["msg"], r"\d{2}/\d{2} \d{2}:\d{2}")
+
+    def test_equal_draw_away_flag_names_forebet_and_stamp(self):
+        flags = self._flags_for((1.57, 4.2, 4.2))
+        self.assertEqual(len(flags), 1)
+        self.assertIn("Identical odds on draw/away (1.57/4.2/4.2)", flags[0]["msg"])
+        self.assertIn("Forebet's own published price", flags[0]["msg"])
+
+    def test_scraped_at_wins_over_now(self):
+        flags = self._flags_for((3.4, 3.4, 1.9), scraped_at="25/12 18:30")
+        self.assertEqual(len(flags), 1)
+        self.assertIn("at 25/12 18:30", flags[0]["msg"])
+
+    def test_distinct_odds_get_no_identical_flag(self):
+        flags = self._flags_for((3.4, 3.5, 1.9))
+        self.assertEqual([f for f in flags if "Identical odds" in f["msg"]], [])
 
 
 class TestCustomSlates(unittest.TestCase):
@@ -3506,6 +3688,124 @@ class TestBrowserClearanceWarmup(unittest.TestCase):
                                 "the target is retried once clearance exists")
 
 
+class TestBrowserFetchSerialised(unittest.TestCase):
+    """The one shared WebDriver is driven by a single thread at a time.
+
+    ``pr`` prefetches with ``--workers N`` (default 2) and every worker falls
+    back to the same browser session when curl_cffi is challenged. Run
+    unsynchronised, thread B's relaunch/quit destroyed the window thread A was
+    navigating: fetches died with "no such window: target window already
+    closed" and "Connection refused" on the dead chromedriver's port, so every
+    browser-fallback match printed "[Skipped — no data]".
+    """
+
+    def test_concurrent_fetches_never_overlap_in_the_driver(self):
+        import threading
+        import browser_fetch
+        from unittest import mock
+
+        real_sleep = time.sleep
+        state = {"active": 0, "peak": 0, "unlocked": 0}
+        guard = threading.Lock()
+
+        class _Driver:
+            def set_page_load_timeout(self, seconds):
+                pass
+
+            @property
+            def page_source(self):
+                return "<html><h1>ok</h1></html>"
+
+            def get(self, url):
+                with guard:
+                    state["active"] += 1
+                    state["peak"] = max(state["peak"], state["active"])
+                    if not browser_fetch._fetch_lock.locked():
+                        state["unlocked"] += 1
+                real_sleep(0.01)  # hold the session long enough to be caught
+                with guard:
+                    state["active"] -= 1
+
+        driver = _Driver()
+        urls = [f"https://site.test/match/{i}" for i in range(4)]
+        with mock.patch.object(browser_fetch, "is_available",
+                               return_value=True), \
+             mock.patch.object(browser_fetch, "_launch",
+                               return_value=driver), \
+             mock.patch("time.sleep"):  # skip the 0.8s settle, not the test's own sleep
+            threads = [threading.Thread(target=browser_fetch.fetch, args=(u,))
+                       for u in urls]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+        self.assertEqual(state["unlocked"], 0,
+                         "a fetch reached the shared WebDriver without the lock")
+        self.assertEqual(state["peak"], 1,
+                         "two prefetch threads were inside the browser at once")
+
+
+class TestStaleProfileReap(unittest.TestCase):
+    """A leftover Chrome on data/browser_profile is reaped before relaunching.
+
+    An interrupted run leaves its headed Chrome and chromedriver behind (they
+    never reach ``atexit``). The next launch then races that instance for the
+    same profile, and chromedriver attaches to a window that is already gone —
+    "no such window: target window already closed" on the first attempt *and*
+    on the relaunch, so the one-relaunch retry never recovers.
+    """
+
+    def test_leftover_holding_the_profile_is_terminated(self):
+        import shutil
+        import subprocess
+        import browser_fetch
+
+        if not sys.platform.startswith("linux"):
+            self.skipTest("the reaper is Linux-only (/proc + pgrep)")
+
+        # A stand-in that looks exactly like a leftover to the reaper: a
+        # chrome-named binary whose cmdline contains the profile path (which
+        # Chrome's --user-data-dir=... always does).
+        os.makedirs(browser_fetch._PROFILE_DIR, exist_ok=True)
+        fake = os.path.join(browser_fetch._PROFILE_DIR, "chrome-stale-test")
+        shutil.copy("/bin/sleep", fake)
+        proc = subprocess.Popen([fake, "30"])
+        try:
+            self.assertTrue(proc.poll() is None)
+            browser_fetch._kill_stale_profile_procs()
+            proc.wait(timeout=15)
+            self.assertIsNotNone(proc.poll(),
+                                 "the leftover must be signalled, not ignored")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            try:
+                os.remove(fake)
+            except OSError:
+                pass
+
+    def test_a_process_that_only_mentions_the_profile_is_left_alone(self):
+        """A shell quoting the path is not our browser: never signal it."""
+        import subprocess
+        import browser_fetch
+
+        if not sys.platform.startswith("linux"):
+            self.skipTest("the reaper is Linux-only (/proc + pgrep)")
+
+        # `bash`, not `chrome`: comm is what keeps this alive.
+        proc = subprocess.Popen(
+            ["bash", "-c",
+             f"while :; do sleep 1; done # {browser_fetch._PROFILE_DIR}"])
+        try:
+            browser_fetch._kill_stale_profile_procs()
+            self.assertIsNone(proc.poll(),
+                              "a non-browser process must not be reaped")
+        finally:
+            proc.kill()
+            proc.wait(timeout=10)
+
+
 class TestLegacyDistutilsShim(unittest.TestCase):
     """undetected-chromedriver imports distutils.version, gone since 3.12.
 
@@ -3978,6 +4278,237 @@ class TestEnsembleOuWeighting(unittest.TestCase):
         rejected = self._predict(odds_over25=1.9, odds_under25=1.9)
         self.assertAlmostEqual(rejected["prob_over"], base["prob_over"], places=6)
         self.assertAlmostEqual(rejected["prob_under"], base["prob_under"], places=6)
+
+
+class TestPredictionConfigIntegrity(unittest.TestCase):
+    """Config helpers must be module-level and must not truncate predict.py's
+    large analysis/report functions (a runtime-loaded helper inserted with
+    column-0 indentation mid-function silently makes every prediction return
+    None)."""
+
+    def test_config_helpers_are_module_level(self):
+        import ast
+        from pathlib import Path
+        src = (Path(__file__).resolve().parent.parent / "predict.py").read_text()
+        tree = ast.parse(src)
+        top = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        for name in ("_odds_floors", "_conf_base", "_publish_every",
+                     "_rec_min", "_rec_k", "_rec_boost", "_banker_min_pct",
+                     "analyze_from_data", "_write_html", "run_forebet_predictions"):
+            self.assertIn(name, top, f"{name} missing from module level")
+
+        # The nested helpers that belong to analyze_from_data / _write_html
+        # must still live inside them, not inside a config helper.
+        afn = top["analyze_from_data"]
+        nested_afn = {n.name for n in ast.walk(afn)
+                      if isinstance(n, ast.FunctionDef)}
+        self.assertIn("_value_adjust", nested_afn)
+        self.assertIn("add", nested_afn)
+        wh = top["_write_html"]
+        nested_wh = {n.name for n in ast.walk(wh)
+                     if isinstance(n, ast.FunctionDef)}
+        self.assertIn("_banker_eval", nested_wh)
+        self.assertGreater(afn.end_lineno - afn.lineno, 1500)
+        self.assertGreater(wh.end_lineno - wh.lineno, 1000)
+
+    def test_config_helpers_read_tracked_config(self):
+        import predict
+        self.assertEqual(predict._odds_floors()["High"], 1.18)
+        self.assertEqual(predict._conf_base()["Medium"], 0.62)
+        self.assertEqual(predict._publish_every(), 50)
+        self.assertEqual(predict._rec_min(), 25)
+        self.assertEqual(predict._rec_k(), 120.0)
+        self.assertEqual(predict._rec_boost(), 0.50)
+        self.assertEqual(predict._banker_min_pct(), 0.72)
+        import synthesis
+        self.assertEqual(synthesis._vig_haircut(), 0.92)
+
+
+class TestReportHonestyFixes(unittest.TestCase):
+    """Pin the xG formatting, config-loader, slip-link and green-highlight fixes."""
+
+    def test_reliable_report_formats_xg_as_decimals_and_falls_back_both_sides(self):
+        import reliable_report as R
+        res = {
+            "home": "Violette AC", "away": "Racing Club Haitien",
+            "league": "Haiti Championnat National", "date": "23/12/2026",
+            "market": "1X2", "pick": "Home win", "confidence": "Medium",
+            "model_prob": 0.77, "_exp_goals": (3.104, 0.35),
+            "all_picks": [{"market": "1X2", "pick": "Home win",
+                           "confidence": "Medium", "model_prob": 0.77}],
+        }
+        rows = R.build_rows([res], {"gate": {}, "base_rates": {}, "calibration": {}})
+        self.assertAlmostEqual(rows[0]["home_xg"], 3.104)
+        self.assertAlmostEqual(rows[0]["away_xg"], 0.35)
+        html = R._table(rows)
+        self.assertIn("<td class='mono'>3.10</td>", html)
+        self.assertIn("<td class='mono'>0.35</td>", html)
+        self.assertNotIn("310.4%", html)
+
+        # Explicit None _exp_goals must not crash
+        res_none = dict(res, _exp_goals=None)
+        rows_none = R.build_rows([res_none], {"gate": {}, "base_rates": {}, "calibration": {}})
+        self.assertIsNone(rows_none[0]["home_xg"])
+        self.assertIsNone(rows_none[0]["away_xg"])
+
+    def test_load_prediction_config_actually_reads_json(self):
+        import predict as P
+        cfg = P._load_prediction_config()
+        self.assertIn("odds_floors", cfg)
+        self.assertIn("publish_every", cfg)
+        self.assertEqual(cfg["publish_every"], 50)
+
+    def test_write_slip_uses_explicit_card_path(self):
+        import reliable_report as R
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "latest_20260101_000000.html").write_text("stale")
+            slip = R.write_slip(
+                [], d / "slip_20261225_110951.html", stamp=False,
+                picks_path=d / "picks_20261225_110951.html",
+                card_path=d / "Violette_AC_20261225_110951.html",
+            )
+            text = slip.read_text()
+        self.assertIn("Violette_AC_20261225_110951.html", text)
+        self.assertNotIn("latest_20260101_000000.html", text)
+
+    def test_gap_warning_is_plain_text_not_escaped_html(self):
+        import reliable_report as R
+        res = {
+            "home": "Vitesse FC", "away": "Salitas",
+            "league": "Burkina Faso Premier League", "date": "24/12/2026",
+            "market": "1X2", "pick": "Home win", "confidence": "Medium-High",
+            "model_prob": 0.68, "odds_home": 1.80, "odds_draw": 3.60, "odds_away": 4.70,
+            "forebet_pct": [55, 25, 20],
+            "all_picks": [{"market": "1X2", "pick": "Home win",
+                           "confidence": "Medium-High", "model_prob": 0.68}],
+        }
+        best = R.best_candidate(res, {"gate": {}, "base_rates": {}, "calibration": {}})
+        self.assertIsNotNone(best)
+        self.assertIsNotNone(best.get("gap_warning"))
+        self.assertNotIn("<span", best["gap_warning"])
+        self.assertNotIn("</span>", best["gap_warning"])
+        self.assertNotIn("%pt", best["gap_warning"])
+        # Verify slip rendering never leaks escaped HTML tags
+        fake_row = {
+            "home": "Vitesse FC", "away": "Salitas",
+            "tier": R.TIER_RELIABLE, "confidence": "Medium-High",
+            "kickoff": "24/12/2026",
+            "best": {
+                "is_primary": True, "no_value": False, "pick": "Home win",
+                "market": "1X2", "odds": 1.80, "ev_pct": 15.2,
+                "shown_prob": 0.64, "expected": 0.435, "lift_pts": 20.5,
+                "confidence": "Medium-High",
+                "gap_warning": "model 64.0% vs market 49.8% (+14pt) — gaps this wide have measured as model error, not edge",
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out = R.write_slip([fake_row], Path(td) / "slip.html", stamp=False)
+            html_out = out.read_text()
+        self.assertIn("(+14pt)", html_out)
+        self.assertNotIn("&lt;span", html_out)
+
+    def test_agreement_and_high_conf_highlights_are_blue_not_green(self):
+        import predict as P
+        ml = {
+            "pick": "Home win", "market": "1X2", "confidence": "High",
+            "all_picks": [
+                {"market": "DC", "pick": "1X", "model_prob": 0.85, "confidence": "High"},
+                {"market": "1X2", "pick": "Home win", "model_prob": 0.63, "confidence": "High"},
+            ],
+            "reasoning": [], "_exp_goals": (1.8, 1.1), "_kelly_stake": 0.0,
+            "_ml_odds": {
+                "ml_1x2": {"odds": {"home": 2.10, "draw": 3.40, "away": 3.60}},
+                "ml_ou": {"odds": {"over": 2.00, "under": 1.80}},
+                "ml_btts": {"odds": {"yes": 2.00, "no": 1.80}},
+            },
+        }
+        row = {
+            "home": "Alpha", "away": "Beta", "league": "Test League",
+            "date": "2026-12-23", "time": "22:00",
+            "url": "https://example.test/match",
+            "confidence": "High", "market": "1X2", "pick": "Home win",
+            "all_picks": [
+                {"market": "DC", "pick": "1X", "model_prob": 0.89, "confidence": "High"},
+                {"market": "1X2", "pick": "Home win", "model_prob": 0.77, "confidence": "High"},
+            ],
+            "_exp_goals": (1.8, 1.1), "_ml_analysis": ml,
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out = P._write_html([row], [row["url"]], False, False,
+                                _save_to=Path(td) / "card.html")
+            html = out.read_text()
+        self.assertIn("background:rgba(59,130,246,0.15)", html)
+        self.assertIn("BOTH models &gt;80% on the same outcome", html)
+        self.assertIn("background:rgba(59,130,246,0.14);border:1px solid #3b82f6;color:#93c5fd;", html)
+        self.assertIn("Consensus picks (both ≥69.5%)", html)
+        self.assertIn("background:rgba(59,130,246,0.06);border:1px solid rgba(59,130,246,0.25);", html)
+
+
+class TestForebetUrlDedup(unittest.TestCase):
+    """Strip URL fragments and deduplicate fixtures by trailing Forebet match id."""
+
+    def test_canonical_url_and_match_id(self):
+        import database as db
+        u1 = "https://www.forebet.com/en/football/matches/al-taawun-lib-military-union-sc-2568002#google_vignette"
+        u2 = "https://www.forebet.com/en/football/matches/al-taawun-(lib)-military-union-sc-2568002/?foo=bar"
+        self.assertEqual(
+            db.canonical_forebet_url(u1),
+            "https://www.forebet.com/en/football/matches/al-taawun-lib-military-union-sc-2568002",
+        )
+        self.assertEqual(db.forebet_match_id(u1), "2568002")
+        self.assertEqual(db.forebet_match_id(u2), "2568002")
+        self.assertIsNone(db.forebet_match_id("https://www.forebet.com/en/football/matches/no-id-here"))
+
+    def test_save_prediction_reuses_id_across_slug_and_fragment_variants(self):
+        import database as db
+        import inspect
+        cols = re.findall(r":(\w+)", inspect.getsource(db.save_prediction))
+        old_path = db.DB_PATH
+        with tempfile.TemporaryDirectory() as td:
+            db.DB_PATH = Path(td) / "test.db"
+            try:
+                db.init_db()
+                base = {c: None for c in cols}
+                base.update({
+                    "home_team": "Al Taawun (LIB)", "away_team": "Military Union SC",
+                    "league": "Libya Premier League", "match_date": "24/12/2026",
+                    "match_time": "15:00", "our_prediction": "Away win",
+                    "our_confidence": "Medium-High", "our_market": "1X2",
+                    "our_stake": 0,
+                })
+                id1 = db.save_prediction(dict(
+                    base, forebet_url="https://www.forebet.com/en/football/matches/al-taawun-lib-military-union-sc-2568002"))
+                id2 = db.save_prediction(dict(
+                    base, forebet_url="https://www.forebet.com/en/football/matches/al-taawun-(lib)-military-union-sc-2568002#google_vignette"))
+                id3 = db.save_prediction(dict(
+                    base, forebet_url="https://www.forebet.com/en/football/matches/al-taawun-lib-military-union-sc-25680029"))
+                conn = db.get_db()
+                cnt = conn.execute("SELECT COUNT(*) FROM matches").fetchone()[0]
+                conn.close()
+                self.assertEqual(id1, id2)
+                self.assertNotEqual(id1, id3)
+                self.assertEqual(cnt, 2)
+            finally:
+                db.DB_PATH = old_path
+
+    def test_write_html_dedupes_cards_by_forebet_match_id(self):
+        import predict as P
+        base = {
+            "home": "Vitesse FC (BFA)", "away": "Salitas",
+            "league": "Burkina Faso Premier League", "date": "24/12/2026", "time": "15:30",
+            "confidence": "Medium-High", "market": "1X2", "pick": "Home win",
+            "all_picks": [{"market": "1X2", "pick": "Home win",
+                           "model_prob": 0.64, "confidence": "Medium-High"}],
+            "_exp_goals": (1.8, 0.9),
+        }
+        r1 = dict(base, match_id=1, url="https://www.forebet.com/en/football/matches/vitesse-fc-bfa-salitas-2565752")
+        r2 = dict(base, match_id=2, url="https://www.forebet.com/en/football/matches/vitesse-fc-(bfa)-salitas-2565752#google_vignette")
+        with tempfile.TemporaryDirectory() as td:
+            out = P._write_html([r1, r2], [r1["url"], r2["url"]], False, False,
+                                _save_to=Path(td) / "card.html")
+            html_out = out.read_text()
+        self.assertEqual(html_out.count('<div class="card" data-match-id='), 1)
 
 
 if __name__ == "__main__":

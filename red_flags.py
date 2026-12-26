@@ -19,6 +19,7 @@ Two entry points:
   detect_red_flags(data, ...)           Surface remaining anomalies as flags.
 """
 
+from datetime import datetime
 from typing import Dict, List, Optional
 
 # Plausibility bounds for per-game averages over a meaningful sample.
@@ -116,6 +117,21 @@ def sanitize_scraped_stats(data: Dict) -> List[str]:
     return fixes
 
 
+def _odds_stamp(data: Dict) -> str:
+    """When these prices were read off Forebet's page.
+
+    The flag survives into the DB and later reports, so it must say *when* the
+    odds were seen: Forebet's feed updates prices after a run, and a reader who
+    checks the live page hours later will find different numbers than the ones
+    quoted here.  A scraper-supplied ``scraped_at`` wins; otherwise the flag is
+    stamped at detection time, which is scrape time in the predict loop.
+    """
+    scraped = data.get("scraped_at")
+    if isinstance(scraped, str) and scraped.strip():
+        return scraped.strip()
+    return datetime.now().strftime("%d/%m %H:%M")
+
+
 def detect_red_flags(
     data: Dict,
     market: Optional[str] = None,
@@ -133,7 +149,6 @@ def detect_red_flags(
     flags: List[Dict[str, str]] = []
 
     # ── 1. Stat sanity ────────────────────────────────────────────────────
-    venue_collapsed = []
     for side in ("home", "away"):
         gp = data.get(f"{side}_games_played")
         label = "Home" if side == "home" else "Away"
@@ -163,22 +178,11 @@ def detect_red_flags(
                             f"avg {venue} ({vcount} venue games vs {gp} overall) — "
                             f"window mismatch; full-season avg is the reliable figure"),
                 })
-        # A big season sample but a collapsed venue block means the venue
-        # averages were (correctly) not recorded — surface why, so the missing
-        # input is read as a known data limitation instead of a silent gap.
-        # This is informational (a constant Forebet rendering quirk, not a
-        # genuine warning sign), so it must not shrink stakes.
-        if gp is not None and gp >= _SMALL_SAMPLE_GP and vcount is not None \
-                and vcount < _SMALL_SAMPLE_GP:
-            venue_collapsed.append(
-                f"{label} venue list collapsed ({vcount} of {gp} games rendered)")
-    if venue_collapsed:
-        flags.append({
-            "severity": "info",
-            "msg": ("Venue-specific goal stats unavailable — " + "; ".join(venue_collapsed)
-                    + " (Forebet serves venue lists JS-collapsed; "
-                      "full-season stats used instead)"),
-        })
+        # Venue blocks are JS-collapsed by Forebet (often 1 rendered row), so
+        # venue-specific goal stats are routinely unavailable and the code
+        # falls back to full-season stats. No flag: it's a constant rendering
+        # quirk, not a per-match warning.
+
 
     # ── 2. Odds anomalies ─────────────────────────────────────────────────
     oh, od, oa = data.get("odds_home"), data.get("odds_draw"), data.get("odds_away")
@@ -195,16 +199,22 @@ def detect_red_flags(
                         f"— verify scrape"),
             })
         elif abs(oh - od) < 1e-9 or abs(od - oa) < 1e-9:
-            # The structured .prmod parse yields genuine market prices, where
-            # an equal home/draw (or draw/away) pair is a normal tight market
-            # (e.g. 3.10/3.10/2.05) — not the old text-order misfire that used
-            # to duplicate the predicted-outcome price. Surface it, but do not
-            # call it a parse artifact.
+            # The structured .prmod parse yields genuine market prices, and
+            # Forebet really does publish an equal pair: the raw HTML carries it
+            # (verified in a real browser as well as over curl), and other odds
+            # aggregators show the same duplicated triple. It is the feed that
+            # repeats one outcome's price, not our parser — but the price is a
+            # snapshot, and Forebet corrects it before kickoff (4 of 13 flagged
+            # fixtures resolved to distinct prices hours later). Say whose price
+            # it is and when it was read, so a reader who finds different
+            # numbers on the live page knows this is a scrape-time snapshot.
             dup = "home/draw" if abs(oh - od) < 1e-9 else "draw/away"
             flags.append({
                 "severity": "high",
-                "msg": (f"Identical odds on {dup} ({oh}/{od}/{oa}) — tight "
-                        f"market or stale prices, verify"),
+                "msg": (f"Identical odds on {dup} ({oh}/{od}/{oa}) — Forebet's "
+                        f"own published price at {_odds_stamp(data)} (feed "
+                        f"duplicated one outcome; snapshot, not a parse error) "
+                        f"— re-check live odds before betting"),
             })
         else:
             overround = 1.0 / oh + 1.0 / od + 1.0 / oa
@@ -243,5 +253,33 @@ def detect_red_flags(
                 "msg": (f"Huge model-market gap on {market} {pick}: "
                         f"{model_prob:.0%} vs {implied:.0%} — verify odds freshness"),
             })
+        else:
+            # De-vig the 1X2 triplet when possible so "priced at market" is
+            # measured against the fair price, not the vig-inflated implied.
+            fair = None
+            if market == "1X2":
+                try:
+                    import odds_guard as _og
+                    _ov, _dev = _og.devig(
+                        [data.get("odds_home"), data.get("odds_draw"),
+                         data.get("odds_away")])
+                    if _dev:
+                        fair = {"Home win": _dev[0], "Draw": _dev[1],
+                                "Away win": _dev[2]}.get(pick)
+                except Exception:
+                    fair = None
+            bench = fair if fair is not None else implied
+            gap_fair = model_prob - bench
+            if model_prob < 0.60 and abs(gap_fair) < 0.05:
+                # The other failure shape: the model sits exactly on the
+                # price. There is no informational disagreement to exploit,
+                # so the pick is only as good as the market's base rate — a
+                # variance pick, not signal.
+                flags.append({
+                    "severity": "high",
+                    "msg": (f"No edge vs market on {market} {pick}: model "
+                            f"{model_prob:.0%} ≈ fair price {bench:.0%} — "
+                            f"pick is variance, not signal"),
+                })
 
     return flags

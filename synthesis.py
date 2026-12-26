@@ -212,7 +212,7 @@ def component_agreement(ctx: MatchContext):
 # When real decimal odds are missing, derive an effective price from Forebet's
 # win percentages (almost always present) by stripping the bookmaker vig.
 # VIG_HAIRCUT (de-vig margin kept out of derived price) loaded from
-# data/prediction_config.json at runtime; default 0.92 keeps ~8% margin.
+# seed/data/prediction_config.json at runtime; default 0.92 keeps ~8% margin.
 _def_vig_haircut = 0.92
 
 
@@ -221,7 +221,7 @@ def _vig_haircut():
     from pathlib import Path
     try:
         cfg = json.loads(
-            Path(__file__).parent / "data" / "prediction_config.json"
+            (Path(__file__).parent / "seed" / "data" / "prediction_config.json")
             .read_text()
         )
         return cfg.get("vig_haircut", _def_vig_haircut)
@@ -300,6 +300,87 @@ def _dc_odds(parts) -> Optional[float]:
     return round(1.0 / (1.0 / parts[0] + 1.0 / parts[1]), 3)
 
 
+# |model_prob - de-vigged market prob| below this means the model has no
+# informational disagreement with the book — the pick is priced like the
+# market and decided by variance, not by edge.
+_NO_EDGE_PT = 0.05
+# Probabilities at/above this are heavy favourites where tracking the market
+# price is expected and unremarkable — the no-edge penalty does not apply.
+_NO_EDGE_PROB_CAP = 0.72
+
+
+def _fb_fair_probs(ctx: MatchContext):
+    """Forebet win percentages as a normalised probability triple, or None."""
+    vals = [_num(ctx.fb_home_pct), _num(ctx.fb_draw_pct), _num(ctx.fb_away_pct)]
+    if any(v is None or v <= 0 for v in vals):
+        return None
+    total = sum(vals)
+    return tuple(v / total for v in vals)
+
+
+def fair_prob_for(ctx: MatchContext, market: str, pick: str) -> Optional[float]:
+    """De-vigged market probability for a candidate pick, or None.
+
+    Unlike ``edge_for`` (which compares against the raw ``1/odds`` implied
+    probability, vig included), this returns the book's *fair* probability so
+    a pick sitting exactly on the market price can be told apart from one the
+    model genuinely outruns.  Falls back to Forebet's percentages — already a
+    probability distribution — when decimal odds fail ``odds_guard``.
+    """
+    fair_1x2 = None
+    if market == "1X2":
+        triple = _validated_1x2(ctx)
+        if triple:
+            fair_1x2 = triple[1]
+        else:
+            fair_1x2 = _fb_fair_probs(ctx)
+        if fair_1x2 is None:
+            return None
+        return {"Home win": fair_1x2[0], "Draw": fair_1x2[1],
+                "Away win": fair_1x2[2]}.get(pick)
+    if market == "DC":
+        triple = _validated_1x2(ctx)
+        if triple:
+            fair_1x2 = triple[1]
+        else:
+            fair_1x2 = _fb_fair_probs(ctx)
+        if fair_1x2 is None:
+            return None
+        covered = {"1X": (0, 1), "X2": (1, 2), "12": (0, 2)}.get(pick)
+        if covered is None:
+            return None
+        return fair_1x2[covered[0]] + fair_1x2[covered[1]]
+    if market == "DNB":
+        triple = _validated_1x2(ctx)
+        if triple:
+            fair_1x2 = triple[1]
+        else:
+            fair_1x2 = _fb_fair_probs(ctx)
+        if fair_1x2 is None or fair_1x2[0] + fair_1x2[2] <= 0:
+            return None
+        if pick == "Home":
+            return fair_1x2[0] / (fair_1x2[0] + fair_1x2[2])
+        if pick == "Away":
+            return fair_1x2[2] / (fair_1x2[0] + fair_1x2[2])
+        return None
+    if market == "O/U":
+        if pick not in ("Over 2.5", "Under 2.5"):
+            return None
+        verdict = odds_guard.validate_ou(ctx.odds_over25, ctx.odds_under25)
+        if not (verdict.ok and verdict.devig):
+            return None
+        fair_o, fair_u = verdict.devig
+        return fair_o if pick == "Over 2.5" else fair_u
+    if market == "BTTS":
+        if pick not in ("Yes", "No"):
+            return None
+        verdict = odds_guard.validate_ou(ctx.odds_btts_yes, ctx.odds_btts_no)
+        if not (verdict.ok and verdict.devig):
+            return None
+        return verdict.devig[0] if pick == "Yes" else verdict.devig[1]
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Uncertainty penalty
 # ---------------------------------------------------------------------------
@@ -331,6 +412,14 @@ def synthesize(ctx: MatchContext, candidates: list, ml_only: bool = False) -> li
     conv_base = 1.0 - unc
 
     drawish = ctx.draw_tendency or (ctx.p_draw >= ctx.p_home and ctx.p_draw >= ctx.p_away)
+
+    # Near pick'em: the 1X2 margin is thin (or expected goals are level) and
+    # the draw carries real mass, so a side pick is decided by variance rather
+    # than by any measurable edge. Measured on live slates, HT losses clustered
+    # in exactly this profile.
+    _exp_gap = abs(ctx.exp_h - ctx.exp_a)
+    pickem = (ctx.p_draw >= 0.20
+              and (ctx.margin < 0.12 or _exp_gap < 0.45))
 
     results = []
     for c in candidates:
@@ -373,6 +462,14 @@ def synthesize(ctx: MatchContext, candidates: list, ml_only: bool = False) -> li
 
         edge = edge_for(ctx, market, pick)
         comp["edge"] = round(edge, 3) if edge is not None else None
+
+        # De-vigged market probability: separates "model agrees with the book"
+        # (no informational edge — a variance pick) from "model outruns the
+        # book" (a real disagreement worth ranking on).
+        fair = fair_prob_for(ctx, market, pick)
+        _raw_prob = c.get("model_prob")
+        mkt_edge = (_raw_prob - fair) if (fair is not None and _raw_prob is not None) else None
+        comp["mkt_edge"] = round(mkt_edge, 3) if mkt_edge is not None else None
 
         if market == "1X2":
             if pick == "Home win":
@@ -431,6 +528,28 @@ def synthesize(ctx: MatchContext, candidates: list, ml_only: bool = False) -> li
         # inflated 1X2 Draw above calibrated O/U picks, a proven weak-market bias.
         if drawish and market == "O/U" and "Under" in pick:
             value *= 1.05
+
+        # ── Variance-pick penalties ──
+        # Two measured failure shapes from live-slate HT grading:
+        #  1. pick'em matches — thin 1X2 margin / level expected goals with a
+        #     live draw; side picks are decided by variance.
+        #  2. market-priced picks — model probability sits on the de-vigged
+        #     price, so there is no informational disagreement to exploit.
+        _flags = []
+        if (pickem and market in ("1X2", "DC", "DNB")
+                and pick != "Draw"):
+            value *= 0.90
+            comp["pickem"] = True
+            _flags.append("pick'em match")
+        if (mkt_edge is not None and _raw_prob is not None
+                and _raw_prob < _NO_EDGE_PROB_CAP
+                and abs(mkt_edge) < _NO_EDGE_PT):
+            value -= 0.04
+            comp["no_edge"] = True
+            _flags.append("priced at market")
+        if _flags:
+            c["reason"] = (c.get("reason", "")
+                           + " [variance pick: " + ", ".join(_flags) + "]").strip()
 
         value = max(0.0, value)
         c["decision_value"] = value

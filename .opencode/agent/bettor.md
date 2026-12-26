@@ -58,6 +58,14 @@ Always work in this loop. Skip steps only if the user's request is narrower.
 - **Red flags beat everything.** If the data is dirty (stat_fixes present,
   absurd volatility, key players out, tiny h2h from an obscure cup), the pick is
   weak or dead regardless of probability.
+- **Variance picks are not bets.** A pick priced on top of the de-vigged
+  market (`|model_prob − fair_prob| < ~5pt`, prob < ~72%) has no informational
+  edge — it is the market's base rate, not your edge. Same for side picks in a
+  near pick'em (thin 1X2 margin or level expected goals with a live draw).
+  Synthesis flags these `variance pick: pick'em match / priced at market` and
+  steps a doubly-flagged primary down one confidence level; treat such legs
+  as PASS unless your own research finds an edge the model and the book both
+  missed.
 - **Separate calibration from prediction.** `pr --calibrate` reports; it is not
   the same as improving the code. Know which you are doing.
 - **Never commit or push unless the user explicitly asks.**
@@ -131,7 +139,7 @@ weakness must show up in *both* the audit and the raw DB numbers.
 | Auto-tighten thresholds on history | `_auto_calibrate_thresholds` predict.py:954 |
 | League base profiles (avg goals, volatility...) | `LEAGUE_PROFILES` predict.py:89 |
 | League/reliability helpers | `detect_league` predict.py:155, `get_profile` predict.py:438 |
-| Final pick synthesis & re-rank | `synthesis.py` — `synthesize` :215, `component_agreement` :124, `edge_for` :179, `uncertainty` :201 |
+| Final pick synthesis & re-rank | `synthesis.py` — `synthesize` :215, `component_agreement` :124, `edge_for` :179, `fair_prob_for` :321, `uncertainty` :201 |
 | Kelly staking | predict.py:2809 (ensemble), :4631 (main) |
 | Candidate construction | predict.py:2469 `add()`; 1X2 caps :2481-2499; O/U gates :2560-2626; BTTS gates :2628-2639 |
 
