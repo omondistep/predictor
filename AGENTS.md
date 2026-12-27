@@ -1,23 +1,25 @@
 # Predictor Instructions
 
-## Bettor Agent (opencode)
+## Betting outputs: removed (Dec 2026)
 
-A sharp, self-improving betting agent ships in this repo (`.opencode/agent/bettor.md`).
-It learns from the model, audits weaknesses, improves the pipeline, and produces
-its own staking card. Select it in opencode, or use its commands:
+The bettor staking card (`bettor_<ts>.html`), the old consensus slip
+(`slip_<ts>.html`), `kelly_log` writes, the card-view stakeable filter and the
+`/bettor` opencode agent were **removed**: on the 26/12 slate the ticketed
+legs went 3/13 and identical latest+RELIABLE picks went 41/84 — the staking
+layer added cost without measured edge. `scripts/bettor.py` remains as a
+manual audit/settle tool only; nothing in a prediction run calls it.
 
-| Command | What it does |
-|---------|--------------|
-| `/bettor audit` | Full weakness report (confidence calibration, anti-leagues, model-vs-model, bias corrections) |
-| `/bettor book <slate>` | Bettor's own card: de-vigged edge, EV%, Quarter-Kelly stakes, league reliability |
-| `/bettor improve <weakness>` | Implement a data-backed fix + verify against history |
+A new **`consensus_<ts>.html`** report replaced the slip (Dec 2026): it is a
+read-only shortlist, not a staking card — RELIABLE picks whose best bet is
+also the card view's primary pick, restricted to **hot leagues** (7d rating)
+at **Medium-High confidence or better**. See "Report Files" below.
 
 Supporting toolbox (stdlib, read-only on `history.db`):
 ```bash
 .venv/bin/python scripts/bettor.py audit            # weakness report
 .venv/bin/python scripts/bettor.py audit --json     # machine-readable
-.venv/bin/python scripts/bettor.py card <preds.json | links.txt>   # betting card
-.venv/bin/python scripts/bettor.py slip <slip.txt>                 # multi-bet leg verdict (BET/PASS/KILL/NO-DATA) + card
+.venv/bin/python scripts/bettor.py card <preds.json | links.txt>   # betting card (manual only)
+.venv/bin/python scripts/bettor.py slip <slip.txt>                 # multi-bet leg verdict (manual only)
 .venv/bin/python scripts/bettor.py research <slip.txt>            # web-check agenda + evidence skeletons
 .venv/bin/python scripts/bettor.py research <slip.txt> --apply    # merge evidence → re-priced verdict
 .venv/bin/python scripts/bettor.py learn            # bias analysis + ML retrain
@@ -26,14 +28,12 @@ Supporting toolbox (stdlib, read-only on `history.db`):
 .venv/bin/python scripts/audit_league_reliability.py [predictions/report.html]  # per-league diagnosis
 .venv/bin/python scripts/analyze_selections.py <selections.txt>       # settle pasted picks by real market + reserve gate
 ```
-House rules the agent follows: no bet without +EV (odds de-vigged), ignore
-samples < 25–30, Quarter-Kelly capped at 5%, scrap picks with red flags, never
-commit unless asked. An **unmeasured league is not a proven one**: `unknown`
-accuracy earns a 0.5 stake haircut, a competition measured at its own base rate
-earns 0.75, only a proven positive edge earns a full stake, and a measured
-negative edge is `COLD` and vetoed. A ticket that would exceed 100% of the
-bankroll has its **lowest-EV legs cut** rather than having every stake scaled
-down to fill the cap.
+House rules for any manual staking work: no bet without +EV (odds de-vigged),
+ignore samples < 25–30, Quarter-Kelly capped at 5%, scrap picks with red
+flags, never commit unless asked. An **unmeasured league is not a proven
+one**: `unknown` accuracy earns a 0.5 stake haircut, a competition measured at
+its own base rate earns 0.75, only a proven positive edge earns a full stake,
+and a measured negative edge is `COLD` and vetoed.
 
 **League reliability is exact and base-relative.** `league_stats.py` replaces
 `LIKE '<country>%'` with an exact normalized competition key. It measures each
@@ -90,19 +90,18 @@ Without `--apply` nothing is changed: you get findings, proposals and verdicts.
 Generated artifacts stay under `data/postmatch/` (gitignored); the verifier is
 the only thing standing between a plausible story and a model change.
 
-## Report Files: `predictions/picks_<timestamp>.html` + card view + bettor card + slip
+## Report Files: `predictions/picks_<timestamp>.html` + card view + consensus slip
 
-A prediction run writes **four** HTML files:
+A prediction run writes **two** HTML files plus a conditional third:
 
 | File | What it is | Measured on resolved history |
 |------|------------|------------------------------|
 | `predictions/picks_<YYYYmmdd_HHMMSS>.html` | The gated report (see below) — the one to read | RELIABLE rows 58.1% vs a 45.7% base (+12.4pt, n=19,327) |
 | `predictions/latest_<YYYYmmdd_HHMMSS>.html` (slate) or `predictions/<Team>_<YYYYmmdd_HHMMSS>.html` (single match) | The classic card view: every fixture as a card with confidence, reasoning and filters | 52.7% vs a ~43.0% base (+9.7pt, n=27,465); the Low bucket is only +2.7pt |
-| `predictions/bettor_<YYYYmmdd_HHMMSS>.html` | The staking card: de-vigged edge, EV%, Quarter-Kelly stakes | Ticketed legs are logged to `kelly_log` (deduped per match/market/pick/odds) and settled by `bettor.py settle` / `audit` once results land; EV is still model disagreement, not edge |
-| `predictions/slip_<YYYYmmdd_HHMMSS>.html` | Consensus slip: RELIABLE rows whose best bet is also the primary pick, at Medium+ confidence with ≥5pt model lift; priced legs (odds passed `odds_guard`) are separated from unpriced ones whose EV cannot be verified | Same RELIABLE selection as `picks` plus a quality floor — Low-confidence RELIABLE picks measured 48.2% hit / −9.0% priced ROI, the weakest published subgroup |
+| `predictions/consensus_<YYYYmmdd_HHMMSS>.html` | The consensus slip — written only when legs qualify | RELIABLE picks where the best bet is also the card view's primary pick, in a **hot** league (7d rating) at **Medium-High+** confidence; priced and unpriced legs split, accumulator view on priced legs |
 
-`predictions/index.html` is navigation only: it links the four files from one
-completed run.
+`predictions/index.html` is navigation only: it links the files from one
+completed run (the consensus card appears only when that run's slip exists).
 
 Every run also tees its terminal output into `logs/run_<YYYYmmdd_HHMMSS>.log`
 (`logs/latest.log` points at the newest one), headed by the command and working
@@ -120,12 +119,12 @@ a **fresh file** instead of replacing the previous output — consecutive runs g
 different, time-differentiated names and older reports stay on disk.
 
 **Mid-run progress is one file, not one per update.** A long slate refreshes
-`predictions/progress.html` and `progress_slip.html` every 50 matches, in place,
-and deletes them when the completed report is written. Without that, every
-50-match publish stamped a new `picks_*`/`slip_*` pair — a 1,521-match run left
+`predictions/progress.html` every 50 matches, in place,
+and deletes it when the completed report is written. Without that, every
+50-match publish stamped a new `picks_*` snapshot — a 1,521-match run left
 ~60 partial files, each a different half-finished snapshot. `index.html` is
 updated only at the end, from that run's explicit paths, so it cannot point at a
-half-finished snapshot or mix `picks`/`latest`/`bettor` from different runs.
+half-finished snapshot or mix `picks`/`latest` from different runs.
 
 `predictions/highestsuccess_<ts>.html` is **opt-in** (`--high-success`), not
 written by default. On a walk-forward holdout its hot-league picks scored 50.8%
@@ -241,9 +240,12 @@ two-way devig, Forebet percentages as the no-odds fallback). Inside
 
 Both flags annotate the candidate reason (`[variance pick: ...]`). When the
 primary carries **both**, `predict.py` steps confidence down one level and
-marks `_variance_pick`; `red_flags.detect_red_flags` also emits a high-sev
+marks `_variance_pick`. A pick'em alone also steps down when `p_draw >= 0.24`
+— on 15,679 resolved side picks that band hits 48.6% and below while the
+0.20–0.24 band holds 53.1% — so market-priced pick'ems and draw-heavy
+pick'ems are both damped without touching the healthy band;
+`red_flags.detect_red_flags` also emits a high-sev
 "No edge vs market" flag on the primary when model ≈ fair price (<60% prob).
-The bettor agent treats doubly-flagged legs as PASS absent independent edge.
 
 ### The ledger key includes the market
 
@@ -447,7 +449,7 @@ What it *does* delete (nothing else is in scope):
 | Target | Why it is disposable |
 |--------|----------------------|
 | `predictions/**` | Entire directory is generated HTML, gitignored; `history.db` is authoritative |
-| `predictions/picks_*` titled `N/M done` + its `slip_*` | A mid-run progress snapshot is never a report; only the newest live one is kept, and the sweep runs before the 36h TTL |
+| `predictions/picks_*` titled `N/M done` (+ legacy `slip_*`) | A mid-run progress snapshot is never a report; only the newest live one is kept, and the sweep runs before the 36h TTL |
 | `**/__pycache__/*.pyc`, `*.pyo` | Re-built on the next import |
 | `data/browser_profile/Default/{Cache,Code Cache,GPUCache,…}` + `Service Worker` caches | Chrome caches, re-fetched on demand |
 | `data/browser_profile/component_crx_cache`, `extensions_crx_cache`, `GPUPersistentCache` | Chrome component downloads |
@@ -709,13 +711,14 @@ rows are excluded from the measurement but not yet from ML training.
   marginal: a LightGBM walk-forward (Jul–Oct) showed −0.0072 log-loss; the
   production-model holdout (train <Sep 1, test ex-ante Sep–Oct) showed no
   measurable change.
-- **High draw probability caps 1X2 side confidence (Nov 2026).** On 10,371
-  resolved Home/Away picks, `p_draw >= 0.30` hits 39.2% (n=171) even when the
-  side has a clear margin, against 54.4% (n=7,627) when `p_draw < 0.28`.
-  The old rule only capped when the draw was within 10pts of the top pick;
-  `_cap_conf_for_draw_risk()` now also caps from 0.30 regardless of margin.
-  It changes ~75 historical rows (42.5% hit) and slightly improves the
-  publishable Medium-High buckets without losing any gate approval. The card
+- **High draw probability caps 1X2 side confidence (Nov 2026, tightened
+  Dec 2026).** Re-measured on 15,679 resolved Home/Away picks, the draw-risk
+  gradient is smooth: `p_draw` 0.20–0.24 hits 53.1%, 0.24–0.28 hits 48.6%,
+  0.28–0.30 hits 43.8% (n=1,961), `>= 0.30` hits ~41–43%, against a 51.7%
+  baseline — and no margin band rescues it (39.8–47.3% across all margins at
+  `p_draw >= 0.28`). `_cap_conf_for_draw_risk()` therefore caps Near
+  Certain/High/Medium-High to Medium from `p_draw >= 0.28` regardless of
+  margin (previously `>= 0.30`, or `>= 0.28` only at margin <= 0.10). The card
   view prints a `⚠ Draw risk` badge and `data-draw-risk="1"`; both
   `scripts/filter_output.py` and `scripts/filter_output2.py` drop those cards,
   plus reserve/youth fixtures, instead of re-promoting them.
@@ -768,7 +771,7 @@ Two mechanisms prevent that wasted run:
 
 Independently, a run whose fixtures are *all* already finished now ends with a
 plain warning rather than a silent success. That combination is what made the
-bettor card report "no bets" on a slate that had been overtaken by time.
+staking card report "no bets" on a slate that had been overtaken by time.
 
 Custom slates carry their generation parameters in the same header:
 `[days=30 high=1 acc=70 n=30]` or `[days=1 hot=1]`. A slate named
@@ -801,14 +804,13 @@ recent-only version of this rule blocked nearly every fixture: only ~250 of
 `links/weekday.html` holds ~946 matches. Serially that is ~45 minutes of
 apparent hang. Two mechanisms fix it:
 
-**Live output.** A run rewrites `predictions/progress.html` (and its paired
-`progress_slip.html`) every 50 matches (`PUBLISH_EVERY`). Open it while the run
+**Live output.** A run rewrites `predictions/progress.html` every 50 matches
+(`PUBLISH_EVERY`). Open it while the run
 continues; it is always a whole-file snapshot, not an append, and it is deleted
 when the completed `picks_<ts>.html` is written. Nothing else is written
 *mid-run* — no `batch_NNN_<ts>.html` files, which is what the old batcher
-produced (46MB across 15 near-duplicate files), and no fresh
-`picks_*`/`slip_*` pair per progress update. The card view and
-`bettor_<ts>.html` are written once, at the end of the run.
+produced (46MB across 15 near-duplicate files). The card view is
+written once, at the end of the run.
 
 **Overlapped fetching.** Measured per match on live fixtures: 2.5s scraping
 against 0.23s of analysis, so scraping is 93% of wall clock and it is spent
@@ -880,7 +882,7 @@ pr --calibrate            # Show accuracy stats per confidence level and league
 - `predictions/picks_<YYYYmmdd_HHMMSS>.html` — **the gated report.** Open this one.
 - `predictions/latest_<YYYYmmdd_HHMMSS>.html` — the full card view (single-match runs write
   `predictions/<Team>_<YYYYmmdd_HHMMSS>.html` instead, same format).
-- `predictions/bettor_<YYYYmmdd_HHMMSS>.html` — the staking card.
+- `predictions/consensus_<YYYYmmdd_HHMMSS>.html` — the consensus slip, when the run produced qualifying legs.
 - The remaining legacy views (`batch_NNN`, `best`, `consistent`, `high80`,
   `bankers`) are written only with `pr --all-reports`.
 
@@ -923,7 +925,7 @@ Cron (scheduled by pr)     → Runs auto_retrain() after 18h
 | `calibration_params.json` | Isotonic regression calibration params |
 | `ml_models/ml_predictor/` | Trained ML model components |
 | `odds_guard.py` | Odds-integrity validator — the only authority on whether a price can be trusted |
-| `reliable_report.py` | Builds `predictions/picks_<ts>.html`, the single gated report |
+| `reliable_report.py` | Builds `predictions/picks_<ts>.html` (the gated report) and `predictions/consensus_<ts>.html` (hot-league Medium-High+ picks both reports agree on) |
 | `data/reliability.json` | The reliability ledger: measured hit rate + base rate per (selection, confidence), calibration curve, odds-integrity counts |
 | `scripts/audit_reliability.py` | Rebuilds the ledger (stamp odds → measure → gate → write JSON) |
 | `league_stats.py` | Exact competition + market reliability; base-relative grades used by `predict.py`, `pipeline.py` and `scripts/bettor.py` |

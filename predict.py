@@ -3975,16 +3975,14 @@ def _demote_draw_primary(primary: dict, candidates: list, reasoning: list,
 def _cap_conf_for_draw_risk(conf: str, p_draw: float, margin: float) -> str:
     """Cap 1X2 side confidence when a high draw probability is unpriced.
 
-    Measured on 10,371 resolved Home/Away picks: p_draw>=.30 with a clear
-    (>=.15) margin hits 39.2% (n=171) against 54.4% (n=7,627) when p_draw<.28.
-    Those picks were labelled Medium-High 35.3% (n=34), well below the bucket's
-    53-57%.  p_draw alone is the signal; requiring a small margin misses most of
-    the affected picks.
+    Re-measured on 15,679 resolved Home/Away picks (Dec 2026): the draw-risk
+    gradient is smooth — p_draw 0.28-0.30 hits 43.8% (n=1,961) and >=0.30 hits
+    ~41-43%, against a 51.7% baseline, and a clear margin does not rescue it
+    (39.8-47.3% across every margin band at p_draw>=0.28).  The 0.28-0.30 band
+    was previously uncapped at margins >0.10, which is where most of the
+    26/12 slate's draw-killed losses sat.
     """
-    if p_draw >= 0.30:
-        if conf in ("Near Certain", "High", "Medium-High"):
-            return "Medium"
-    elif p_draw >= 0.28 and margin <= 0.10:
+    if p_draw >= 0.28:
         if conf in ("Near Certain", "High", "Medium-High"):
             return "Medium"
     return conf
@@ -5771,16 +5769,24 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
         reasoning.append(
             f"⚠ Variance pick: {primary.get('market')}: {primary.get('pick')} "
             f"— {'; '.join(_vbits)}")
-        if _pc.get("no_edge") and _pc.get("pickem") \
+        # Step down when the pick is variance-decided: priced at market, or a
+        # pick'em whose draw mass sits in the measured losing bands
+        # (p_draw >= .24 hits 48.6% and below on 15,679 resolved side picks;
+        # the 0.20-0.24 band at 53.1% is left alone).
+        if _pc.get("pickem") and (_pc.get("no_edge") or (p_draw or 0.0) >= 0.24) \
                 and primary.get("confidence") not in (None, "Low"):
             _step_down = {"Near Certain": "High", "High": "Medium-High",
                           "Medium-High": "Medium", "Medium": "Low"}
             _new_conf = _step_down.get(primary.get("confidence"))
             if _new_conf and CONF_RANK.get(_new_conf, 99) > CONF_RANK.get(
                     primary.get("confidence"), 99):
+                _why = ("market-priced pick'em — variance, not edge"
+                        if _pc.get("no_edge")
+                        else f"draw-risk pick'em (p_draw {(p_draw or 0):.0%}) "
+                             "— variance, not edge")
                 reasoning.append(
                     f"⚠ Confidence {primary['confidence']} → {_new_conf} "
-                    f"(market-priced pick'em — variance, not edge)")
+                    f"({_why})")
                 primary["confidence"] = _new_conf
                 primary["_variance_pick"] = True
 
@@ -5958,7 +5964,7 @@ def analyze_from_data(data: dict, use_ml: bool = False) -> dict:
     # ── Reserve-side flag, name-based ──
     # match_context only knows about reserve sides when a context row was
     # scraped; the team names themselves are always available, so a B-team
-    # fixture is flagged on every report surface (card view, terminal, slip)
+    # fixture is flagged on every report surface (card view, terminal)
     # instead of slipping through when context is missing.
     try:
         from reserve_filter import reserve_reason as _reserve_reason
@@ -6474,8 +6480,8 @@ def _prefetch_scrape(urls, workers):
                 yield u, {"_scrape_error": str(exc)}
 
 
-# Every prediction run writes picks.html, the card-format view (latest.html /
-# <Team>.html) and bettor.html. This flag adds the remaining per-angle reports
+# Every prediction run writes picks.html and the card-format view
+# (latest.html / <Team>.html). This flag adds the remaining per-angle reports
 # (best/consistent/high80/bankers/batch_NNN). Set from --all-reports in main().
 WRITE_LEGACY_REPORTS = False
 
@@ -6506,11 +6512,10 @@ def _write_html(results, all_urls, compare_forebet, high_only,
                 _primary=False, _open_browser=True):
     """Generate an HTML report of predictions and update index.
 
-    *_primary* marks the run's own call. A primary run always writes three
-    outputs: picks_<timestamp>.html (the reliability-gated report), the
-    card-format view (predictions/latest_<timestamp>.html for a slate,
-    predictions/<Team>_<timestamp>.html for a single link) and
-    bettor_<timestamp>.html (the staking card). Every output name carries a
+    *_primary* marks the run's own call. A primary run always writes two
+    outputs: picks_<timestamp>.html (the reliability-gated report) and
+    the card-format view (predictions/latest_<timestamp>.html for a slate,
+    predictions/<Team>_<timestamp>.html for a single link). Every output name carries a
     timestamp so a new run writes a fresh file instead of replacing an older
     one. Secondary angle reports (best/consistent/high80/bankers/batch) pass
     only *_save_to*, write their file and return; those stay behind
@@ -7593,12 +7598,6 @@ select {{ cursor:pointer; }}
   <option value="DC">DC</option>
   <option value="DNB">DNB</option>
 </select>
-<select id="filterTicket" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
-  <option value="">Stakeable: Any</option>
-  <option value="ticket">Action ticket only</option>
-  <option value="vetoed">Vetoed by staking gates</option>
-  <option value="no-quote">No priced candidate</option>
-</select>
 <select id="filterLeague" style="padding:8px 12px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;font-size:0.9rem;outline:none;">
   <option value="">League: Any</option>
   {"".join(f'<option value="{lg}">{lg}</option>' for lg in sorted(set(str(r.get('league', '')).replace('"', '') for r in filtered if r.get('league'))))}
@@ -7647,7 +7646,6 @@ const filterExp = document.getElementById('filterExpTotal');
 const filterSide = document.getElementById('filterSide');
 const filterConf = document.getElementById('filterConf');
 const filterMarket = document.getElementById('filterMarket');
-const filterTicket = document.getElementById('filterTicket');
 const filterLeague = document.getElementById('filterLeague');
 const filterEdge = document.getElementById('filterEdge');
 const filterDrawRisk = document.getElementById('filterDrawRisk');
@@ -7670,7 +7668,6 @@ function applyFilters() {{
   const side = filterSide.value;
   const conf = filterConf.value;
   const market = filterMarket.value;
-  const ticket = filterTicket.value;
   const league = filterLeague.value;
   const edge = filterEdge.value;
   const drawRisk = filterDrawRisk.value;
@@ -7717,10 +7714,6 @@ function applyFilters() {{
     // Market filter
     if (show && market) {{
       if (card.dataset.market !== market) show = false;
-    }}
-    // Staking-gate filter (set by bettor.py, not recomputed in the browser)
-    if (show && ticket) {{
-      if ((card.dataset.ticket || 'no-quote') !== ticket) show = false;
     }}
     // League filter
     if (show && league) {{
@@ -7777,7 +7770,7 @@ function applyFilters() {{
   if (matchCount) matchCount.textContent = visible + ' / ' + cards.length;
 }}
 
-[searchInput, filterExp, filterSide, filterConf, filterMarket, filterTicket, filterLeague, filterEdge, filterDrawRisk, filterHot, filter1HFT, filterDate, filterTime].forEach(el => {{
+[searchInput, filterExp, filterSide, filterConf, filterMarket, filterLeague, filterEdge, filterDrawRisk, filterHot, filter1HFT, filterDate, filterTime].forEach(el => {{
   if (el) el.addEventListener(el.tagName === 'INPUT' ? 'input' : 'change', applyFilters);
 }});
 const detailsToggle = document.getElementById('toggleDetails');
@@ -7828,6 +7821,16 @@ applyFilters();
     except Exception as _pe:
         log(f"Reliable picks report skipped: {_pe}")
 
+    # The consensus slip is written beside the picks report by
+    # reliable_report.write_report when qualifying legs exist.
+    consensus_path = None
+    if picks_path is not None:
+        _cand = picks_path.with_name(
+            picks_path.name.replace("picks", "consensus", 1))
+        if _cand.is_file():
+            consensus_path = _cand
+            log(f"Consensus picks: {consensus_path.resolve()}")
+
     # The live progress view has served its purpose once a completed report
     # exists.  Deleting it here means an interrupted run leaves at most one
     # clearly-labelled progress.html behind, never a directory of partial
@@ -7845,58 +7848,8 @@ applyFilters();
     # fresh file each run; the previous one simply stays on disk); a single-link
     # run already wrote predictions/<Team>_<timestamp>.html above and must not
     # clobber latest_<timestamp>.html, which holds the multi-link run.
-    # ── Bettor's card gates, computed once and shared with the card view ──
-    # The staking math (de-vig, calibration, gap cap, reliability, confidence,
-    # reserve and final-pick vetoes) lives only in bettor.py.  The classic card
-    # view gets a read-only per-match verdict so you can filter to the legs the
-    # ticket would actually stake without a second implementation of the rules.
-    bettor_path = None
-    _bcard = None
-    _ticket_status = {}
-    if _primary:
-        try:
-            import importlib.util as _ilu
-            _bspec = _ilu.spec_from_file_location(
-                "bettor_card", Path(__file__).parent / "scripts" / "bettor.py")
-            _bmod = _ilu.module_from_spec(_bspec)
-            _bspec.loader.exec_module(_bmod)
-            _bcard = _bmod.build_card(filtered)
-            _ticket_status = _bmod.card_match_status(_bcard)
-            try:
-                _bmod._log_kelly(_bcard.get("value_picks") or [])
-            except Exception:
-                pass
-            bettor_path = stamped_path(pred_dir / "bettor.html")
-            bettor_path.write_text(_bmod.render_card_html(_bcard))
-            log(f"Bettor's card report: {bettor_path.resolve()} "
-                f"({len(_bcard['value_picks'])} +EV picks)")
-        except Exception as _be:
-            log(f"Bettor card report skipped: {_be}")
-
     card_path = None
     if _primary:
-        # Annotate each card with the staking verdict.  Only the outer div's
-        # data-* are touched, so the gate text stays exactly as bettor.py
-        # wrote it and every fixture stays in the reference view.
-        _html_parts = html.split("<div class=\"card\" data-match-id=")
-        if len(_html_parts) > 1:
-            _by_id = {str(_r.get("match_id", "")): _r for _r in filtered
-                      if _r.get("match_id")}
-            _patched = [_html_parts[0]]
-            for _index, _part in enumerate(_html_parts[1:]):
-                _mid = _part.split('"', 1)[0]
-                _row = _by_id.get(_mid)
-                if _row is None and _index < len(filtered):
-                    _row = filtered[_index]
-                if _row is not None:
-                    _label = f"{_row['home']} vs {_row['away']}"
-                    _state, _reason = _ticket_status.get(
-                        _label, ("no-quote", "no priced candidate"))
-                else:
-                    _state, _reason = ("no-quote", "no priced candidate")
-                _attrs = (f' data-ticket="{_state}" data-veto="{_reason}">')
-                _patched.append(_part.replace(">", _attrs, 1) if ">" in _part else _part)
-            html = "<div class=\"card\" data-match-id=".join(_patched)
         if _save_to:
             card_path = _save_to
         else:
@@ -7904,49 +7857,37 @@ applyFilters();
             card_path.write_text(html)
             log(f"Card report: {card_path.resolve()}")
 
-    def _print_bettor_line():
-        if bettor_path and _bcard:
-            _evn = len(_bcard.get("value_picks") or [])
-            _est = sum(p.get("stake_pct", 0)
-                       for p in (_bcard.get("value_picks") or []))
-            _bline = f"→ predictions/{bettor_path.name}  ({_evn} +EV picks"
-            if _evn:
-                _bline += f" · total stake {_est:.1f}%"
-            print(_bline + ")")
-
     def _write_run_index(picks_path=picks_path, card=card_path):
-        """Link the four reports this run actually wrote, not the newest files.
+        """Link the reports this run actually wrote, not the newest files.
 
         ``write_report`` no longer repoints the index on every progress write,
         so this is the one place the entry page is updated.  Passing explicit
-        paths keeps picks/latest/bettor/slip from different runs from being
-        mixed on the index.
+        paths keeps picks/latest from different runs from being mixed on the
+        index.
         """
         if not _primary or not picks_path:
             return
         try:
             import reliable_report as _rr
-            _rr.write_index(pred_dir, picks=picks_path, card=card_path,
-                            slip=_rr.slip_path_for(picks_path))
+            _rr.write_index(pred_dir, picks=picks_path, card=card_path)
         except Exception as _ie:
             log(f"Index update skipped: {_ie}")
 
-    # Single-link run: team card + picks + bettor are written; stop here so
+    # Single-link run: team card + picks are written; stop here so
     # latest_<ts>.html and the other angle reports are never touched.
     if _primary and _save_to:
         _write_run_index(picks_path=picks_path, card=card_path)
         if _open_browser:
             if picks_path:
                 webbrowser.open(str(picks_path.resolve()))
-            if bettor_path:
-                webbrowser.open(str(bettor_path.resolve()))
         if picks_path:
             print(f"→ predictions/{picks_path.name}  ({n_rel}/{len(results)} cleared "
                   f"the reliability gate)")
         if card_path:
             print(f"→ predictions/{card_path.name}  ({len(results)} match"
                   f"{'es' if len(results) != 1 else ''}, full card view)")
-        _print_bettor_line()
+        if consensus_path:
+            print(f"→ predictions/{consensus_path.name}  (consensus slip)")
         return card_path, None, None, None, None
 
     if not WRITE_LEGACY_REPORTS:
@@ -7955,20 +7896,19 @@ applyFilters();
                 webbrowser.open(str(picks_path.resolve()))
             if card_path:
                 webbrowser.open(str(card_path.resolve()))
-            if bettor_path:
-                webbrowser.open(str(bettor_path.resolve()))
         if picks_path:
             print(f"→ predictions/{picks_path.name}  ({n_rel}/{len(results)} cleared "
                   f"the reliability gate)")
         if card_path:
             print(f"→ predictions/{card_path.name}  ({len(results)} match"
                   f"{'es' if len(results) != 1 else ''}, full card view)")
-        _print_bettor_line()
+        if consensus_path:
+            print(f"→ predictions/{consensus_path.name}  (consensus slip)")
         _write_run_index(picks_path=picks_path, card=card_path)
         return card_path or picks_path, None, None, None, None
 
     # ── Legacy angle reports (opt-in via --all-reports) ──
-    # latest_<ts>.html and bettor_<ts>.html are already written above.
+    # latest_<ts>.html is already written above.
     report_path = card_path
 
     # ── Yellow-border (default pick confirmed by both models) report ──
@@ -8035,8 +7975,6 @@ applyFilters();
             webbrowser.open(str(high80_path.resolve()))
         if banker_path:
             webbrowser.open(str(banker_path.resolve()))
-        if bettor_path:
-            webbrowser.open(str(bettor_path.resolve()))
 
     # ── Best-picks / consensus / high-conviction reports summary ──
     if picks_path:
@@ -8051,7 +7989,6 @@ applyFilters();
         print(f"→ predictions/{high80_path.name}  ({len([r for r in results if _high80_picks(r)])} matches >80% | {n_same} shared-outcome, {n_sep} separate-outcome)")
     if banker_path:
         print(f"→ predictions/{banker_path.name}  ({len(banker_results)} highest-probability-of-success matches)")
-    _print_bettor_line()
     _write_run_index(picks_path=picks_path, card=card_path)
 
     return report_path, yellow_path, consistent_path, high80_path, banker_path
@@ -8414,8 +8351,8 @@ def _slate_needs_refresh(path: str, kind: str):
 
     ``today`` is stale the moment the calendar rolls over — yesterday's slate is
     a list of matches that have already been played, which is precisely the
-    failure mode that makes a run look broken and makes the bettor card report
-    no bets. ``weekday`` and ``weekend`` are rolling multi-day lists, so they
+    failure mode that makes a run look broken and leaves the gated report
+    empty. ``weekday`` and ``weekend`` are rolling multi-day lists, so they
     only go stale once they are more than half a day old.
     """
     stamp = _links_generated_at(path)
@@ -9148,7 +9085,7 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
         A 1,521-match slate can take hours, so the report is rewritten every
         50 matches.  It must be the *same* file each time: calling
         ``write_report`` with a fresh stamp here left a partial
-        ``picks_<ts>.html`` + ``slip_<ts>.html`` pair every 50 matches (~60
+        ``picks_<ts>.html`` snapshot every 50 matches (~60
         files for one slate), each a different half-finished snapshot, and
         repointed ``index.html`` at the newest one.  ``progress.html`` is
         overwritten in place and removed once the completed report is written.
@@ -10471,7 +10408,7 @@ Options:
                         help="Also write the legacy secondary reports (best/"
                              "consistent/high80/bankers + batch files). Off by "
                              "default; every run already writes the timestamped "
-                             "picks/<ts>.html report, the card view and bettor card")
+                             "picks/<ts>.html report and the card view")
     parser.add_argument("--high-success", action="store_true",
                         help="Also write the high-success-rate-leagues card view. "
                              "Off by default: on a walk-forward holdout its picks "
@@ -10526,8 +10463,8 @@ Options:
     init_db()
 
     # Every run writes the timestamped picks report (the reliability-gated
-    # report), the timestamped card view (latest_<ts>.html or <Team>_<ts>.html)
-    # and the timestamped bettor card. The remaining
+    # report) and the timestamped card view (latest_<ts>.html or <Team>_<ts>.html).
+    # The remaining
     # per-angle reports (best/consistent/high80/bankers/batch_NNN) each
     # reprint the model's own stated probability without any statement of how
     # often that kind of pick has actually landed, which is why so many of

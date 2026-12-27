@@ -531,7 +531,7 @@ class TestThreeWay1X2Indicator(unittest.TestCase):
 
         It is only reached when at least one fixture clears the high-success
         filter, so a short slate appeared to work and a larger one crashed
-        after writing the picks, card and bettor reports.
+        after writing the picks and card reports.
         """
         import inspect
         import predict as P
@@ -1183,6 +1183,13 @@ class TestDrawRiskCap(unittest.TestCase):
         import predict as P
         self.assertEqual(P._cap_conf_for_draw_risk("High", 0.29, 0.05), "Medium")
         self.assertEqual(P._cap_conf_for_draw_risk("Medium-High", 0.28, 0.10), "Medium")
+
+    def test_clear_margin_no_longer_rescues_028_band(self):
+        # 15,679 resolved side picks: p_draw 0.28-0.30 hits 43.8% at every
+        # margin band — a clear margin does not rescue the pick.
+        import predict as P
+        self.assertEqual(P._cap_conf_for_draw_risk("High", 0.29, 0.40), "Medium")
+        self.assertEqual(P._cap_conf_for_draw_risk("Medium-High", 0.285, 0.25), "Medium")
 
     def test_high_draw_probability_caps_without_margin_requirement(self):
         import predict as P
@@ -1890,286 +1897,6 @@ class TestBestBet(unittest.TestCase):
         self.assertIn("model error, not edge", cell)
 
 
-class TestBettorStaking(unittest.TestCase):
-    """Stakes must be earned by evidence and must never over-bet the bankroll.
-
-    Two shipped defects: an unmeasured league was paid the same full stake as
-    a proven one, and the cap was applied by scaling every stake down to fill
-    exactly 100% of the bankroll — so a thin card was always all-in.
-    """
-
-    @staticmethod
-    def _match(home, prob, odds_over=1.90, odds_under=1.95, league="Atlantis Test League"):
-        return {
-            "home": home, "away": "Rivals FC", "date": "19/10/2026",
-            "league": league, "pick": "Over 2.5", "market": "O/U",
-            "odds_over25": odds_over, "odds_under25": odds_under,
-            "all_picks": [{"market": "O/U", "pick": "Over 2.5",
-                           "confidence": "Medium", "model_prob": prob}],
-        }
-
-    @classmethod
-    def setUpClass(cls):
-        sys.path.insert(0, os.path.join(ROOT, "scripts"))
-        import bettor
-        from unittest import mock
-        cls.B = bettor
-        # These tests are about stakes, not the ledger: force every bucket
-        # RELIABLE so a stale or absent reliability.json cannot empty the
-        # ticket out from under them (the HELD gate has its own tests).
-        mock.patch.object(
-            bettor, "classify_pick",
-            lambda pick, confidence, ledger, market=None:
-                {"tier": "RELIABLE", "n": 999}).start()
-        # Stake arithmetic is under test, not the ledger's calibration curve.
-        mock.patch.object(
-            bettor, "calibrated", lambda prob, ledger: prob).start()
-        cls.addClassCleanup(mock.patch.stopall)
-
-    def test_unknown_league_gets_the_weak_haircut_not_full_stake(self):
-        B = self.B
-        import league_stats
-        prime = league_stats.league_key("Prime Liga")
-        seconda = league_stats.league_key("Seconda Liga")
-        acc = {"O/U": {
-            prime: {"n": 60, "grade": "reliable", "edge_pts": 6.0},
-            seconda: {"n": 60, "grade": "weak", "edge_pts": -7.0},
-        }}
-        self.assertEqual(B._rel_factor(acc, "Prime Liga", "O/U"), (1.0, "STUD"))
-        # measured at its own base rate gets the middle haircut, not the
-        # full stake reserved for a proven edge …
-        acc["O/U"][prime] = {"n": 60, "grade": "at_base", "edge_pts": 0.5}
-        self.assertEqual(B._rel_factor(acc, "Prime Liga", "O/U"), (0.75, "ok"))
-        # … a measured negative edge is vetoed outright …
-        self.assertEqual(B._rel_factor(acc, "Seconda Liga", "O/U"), (0.0, "COLD"))
-        # … and a league nothing has ever scored sits in the same bucket as
-        # the weak one, not at the STUD stake.
-        self.assertEqual(B._rel_factor(acc, "Atlantis Test League", "O/U"),
-                         (0.5, "unknown"))
-
-    def test_cap_cuts_the_weakest_legs_instead_of_scaling_everyone_down(self):
-        import unittest.mock as mock
-        B = self.B
-        # Beliefs stay within 10pts of the ~51% de-vigged price so the new
-        # model-market cap does not flatten them into one stake — this test is
-        # about the bankroll cap, not the longshot cap.
-        matches = [self._match(f"Team {i}", prob)
-                   for i, prob in enumerate((0.60, 0.60, 0.60, 0.60, 0.60, 0.60, 0.59),
-                                            start=1)]
-        with mock.patch.object(B, "TOTAL_BANKROLL_CAP_PCT", 9.0):
-            card = B.build_card(matches)
-        legs = card["value_picks"]
-        self.assertLessEqual(card["total_stake_pct"], 9.0)
-        self.assertGreater(card["capped_off"], 0)
-        # the weakest EV went first, and nobody was diluted to fit
-        cut = [p for p in card["all_candidates"]
-               if "card cap" in (p.get("note") or "")]
-        self.assertTrue(cut)
-        self.assertTrue(any(p["match"].startswith("Team 7") for p in cut))
-        self.assertEqual(len(legs) + len(cut), len(matches))
-        for p in legs:
-            self.assertGreater(p["ev_pct"], 0.0)
-            self.assertEqual(p["stake_pct"],
-                             round(round(min((p["odds"] * p["model_prob"] - 1)
-                                             / (p["odds"] - 1) * 0.25, 0.05), 3)
-                                   * 0.5 * 100, 2))
-        self.assertEqual(card["total_stake_pct"],
-                         round(sum(p["stake_pct"] for p in legs), 2))
-
-
-class TestBettorGates(unittest.TestCase):
-    """Reserve sides and picks-gate HELD buckets must never reach the ticket.
-
-    A +EV longshot on a youth side, or on a (selection, confidence) bucket
-    with no measured edge, is exactly the class of leg the model is worst at
-    pricing (longshots: model 34.5% vs realised 12.7%) — it stays visible in
-    all_candidates, annotated, and never gets a stake.
-    """
-
-    @staticmethod
-    def _match(home="Rivals United", pick="Over 2.5", prob=0.60):
-        return {
-            "home": home, "away": "Away FC", "date": "20/10/2026",
-            "league": "Atlantis Test League", "pick": pick, "market": "O/U",
-            "odds_over25": 1.90, "odds_under25": 1.95,
-            "all_picks": [{"market": "O/U", "pick": pick,
-                           "confidence": "Medium", "model_prob": prob}],
-        }
-
-    @classmethod
-    def setUpClass(cls):
-        sys.path.insert(0, os.path.join(ROOT, "scripts"))
-        import bettor
-        cls.B = bettor
-
-    def _build(self, tier, n=999, match=None):
-        import unittest.mock as mock
-        with mock.patch.object(self.B, "classify_pick",
-                               lambda pick, confidence, ledger, market=None:
-                                   {"tier": tier, "n": n}):
-            return self.B.build_card([match or self._match()])
-
-    def test_held_bucket_leg_is_visible_but_never_ticketed(self):
-        card = self._build("HELD", n=36)
-        self.assertEqual(card["value_picks"], [])
-        cand = card["all_candidates"]
-        self.assertEqual(len(cand), 1)
-        self.assertTrue(cand[0].get("not_bettable"))
-        self.assertIn("HELD by picks gate (n=36)", cand[0]["note"])
-        self.assertEqual(card["blocked_held"], 1)
-        self.assertEqual(card["blocked_reserve"], 0)
-
-    def test_publishable_bucket_still_tickets(self):
-        card = self._build("RELIABLE")
-        self.assertEqual(len(card["value_picks"]), 1)
-        p = card["value_picks"][0]
-        self.assertEqual(p["tier"], "RELIABLE")
-        self.assertFalse(p.get("not_bettable"))
-        self.assertEqual(card["blocked_held"], 0)
-
-    def test_reserve_fixture_is_never_ticketed(self):
-        card = self._build("RELIABLE", match=self._match(home="Betis III"))
-        self.assertEqual(card["value_picks"], [])
-        cand = card["all_candidates"]
-        self.assertTrue(cand[0].get("not_bettable"))
-        self.assertIn("reserve/second team", cand[0]["note"])
-        self.assertEqual(card["blocked_reserve"], 1)
-
-    def test_watch_bucket_is_still_stakeable(self):
-        card = self._build("WATCH")
-        self.assertEqual(len(card["value_picks"]), 1)
-        self.assertEqual(card["value_picks"][0]["tier"], "WATCH")
-
-    def test_reliability_badge_renders_as_html_not_escaped_text(self):
-        card = self._build("RELIABLE")
-        card["value_picks"][0]["reliability"] = "WEAK"
-        html_out = self.B.render_card_html(card)
-        self.assertIn('<span style="color:#facc15;font-weight:700;">WEAK</span>',
-                      html_out)
-        self.assertNotIn("WEAK&lt;/span&gt;", html_out)
-
-
-class TestBettorFinalCallGates(unittest.TestCase):
-    """The card must price the model's settled verdict, not a raw candidate.
-
-    The 29/11/2026 action ticket staked a 6.00, a 4.75 and a 3.90 longshot
-    off raw Poisson probabilities (45/44/47%) that were 23-30pts above the
-    de-vigged market, while the report's final call was the opposite side at
-    Low confidence.  Comparable settled legs win 15% and return -22.6%.
-    """
-
-    @staticmethod
-    def _match(final_pick="Home win", final_conf="Low", final_prob=0.32,
-               candidates=None):
-        return {
-            "home": "Kellermann", "away": "FC Sochaux", "date": "29/11/2026",
-            "league": "France Coupe de France", "pick": final_pick,
-            "market": "1X2", "confidence": final_conf,
-            "_model_prob": final_prob,
-            "forebet_pct": (34, 19, 47),
-            "odds_home": 6.0, "odds_draw": 4.75, "odds_away": 1.36,
-            "odds_over25": 1.90, "odds_under25": 1.95,
-            "all_picks": candidates if candidates is not None else [
-                {"market": "1X2", "pick": "Home win", "confidence": "Medium",
-                 "model_prob": 0.4535},
-                {"market": "1X2", "pick": "Away win", "confidence": "Medium",
-                 "model_prob": 0.3199},
-            ],
-        }
-
-    @classmethod
-    def setUpClass(cls):
-        sys.path.insert(0, os.path.join(ROOT, "scripts"))
-        import bettor
-        from unittest import mock
-        cls.B = bettor
-        mock.patch.object(bettor, "classify_pick",
-                          lambda pick, confidence, ledger, market=None:
-                              {"tier": "RELIABLE", "n": 999}).start()
-        # Isolate the disagreement cap from calibration drift.
-        mock.patch.object(bettor, "calibrated", lambda prob, ledger: prob).start()
-        cls.addClassCleanup(mock.patch.stopall)
-
-    def test_candidate_contradicting_the_final_pick_is_never_ticketed(self):
-        card = self.B.build_card([self._match()])
-        self.assertEqual(card["value_picks"], [])
-        self.assertEqual(card["blocked_contradict"], 1)
-        contradicted = [p for p in card["all_candidates"]
-                        if p.get("contradicts_final")]
-        self.assertEqual(len(contradicted), 1)
-        self.assertEqual(contradicted[0]["pick"], "Away win")
-        self.assertIn("contradicts the model's final pick",
-                      contradicted[0]["note"])
-
-    def test_primary_is_priced_off_the_final_probability_and_confidence(self):
-        m = self._match()
-        # A market-agreeing price isolates the override from the gap cap.
-        m.update({"odds_home": 1.90, "odds_draw": 3.60, "odds_away": 4.00,
-                  "forebet_pct": (50, 25, 25)})
-        card = self.B.build_card([m])
-        primary = next(p for p in card["all_candidates"] if p["is_primary"])
-        self.assertEqual(primary["model_prob"], 0.32)
-        self.assertEqual(primary["confidence"], "Low")
-        self.assertTrue(primary.get("not_bettable"))
-        self.assertIn("Low confidence", primary["note"])
-
-    def test_model_market_gap_is_capped_at_ten_points(self):
-        m = self._match(final_pick="Home win", final_conf="Medium",
-                        final_prob=0.70,
-                        candidates=[{"market": "1X2", "pick": "Home win",
-                                     "confidence": "Medium", "model_prob": 0.70}])
-        card = self.B.build_card([m])
-        p = card["all_candidates"][0]
-        # 1.90/4.75/1.36 de-vigs to ~15% home; 70% is a 55pt disagreement.
-        self.assertGreater(p["model_market_gap_pts"], 50)
-        self.assertAlmostEqual(p["cal_prob"], p["fair_prob"] + 0.10, places=4)
-        self.assertAlmostEqual(p["edge_pct"], 10.0, places=2)
-        self.assertIn("capped to +10pt", p["note"])
-        self.assertLess(p["stake_pct"], 5.0)
-
-    def test_side_market_never_outranks_the_final_confidence(self):
-        m = self._match(candidates=[
-            {"market": "O/U", "pick": "Over 2.5", "confidence": "Medium-High",
-             "model_prob": 0.60}])
-        card = self.B.build_card([m])
-        side = next(p for p in card["all_candidates"] if p["market"] == "O/U")
-        self.assertEqual(side["confidence"], "Low")
-        self.assertEqual(card["value_picks"], [])
-
-    def test_card_match_status_reports_the_same_verdict_as_the_ticket(self):
-        m = self._match()
-        card = self.B.build_card([m])
-        self.assertEqual(card["value_picks"], [])
-        status = self.B.card_match_status(card)
-        self.assertEqual(status["Kellermann vs FC Sochaux"][0], "vetoed")
-        self.assertIn("contradict-final", status["Kellermann vs FC Sochaux"][1])
-
-
-class TestLatestStakingFilter(unittest.TestCase):
-    """The classic card view must expose the bettor verdict as data-*, not
-    re-implement the gate in JavaScript or a second Python module."""
-
-    @staticmethod
-    def _run():
-        root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        with open(os.path.join(root, "predict.py"), encoding="utf-8") as f: return f.read()
-
-    def test_toolbar_has_stakeable_selector_and_js_uses_dataset(self):
-        src = self._run()
-        self.assertIn('id="filterTicket"', src)
-        self.assertIn("card.dataset.ticket", src)
-        self.assertIn("[searchInput, filterExp, filterSide, filterConf, "
-                      "filterMarket, filterTicket, filterLeague, filterEdge, "
-                      "filterDrawRisk, filterHot, filter1HFT, "
-                      "filterDate, filterTime]", src)
-
-    def test_card_html_is_annotated_from_one_bettor_build(self):
-        src = self._run()
-        self.assertIn('_ticket_status = _bmod.card_match_status(_bcard)', src)
-        self.assertIn('data-ticket="{_state}" data-veto="{_reason}"', src)
-        self.assertEqual(src.count("_bmod.build_card(filtered)"), 1)
-
-
 class TestMLLeakageAndElo(unittest.TestCase):
     """The ML feature vector must only contain information known before kickoff.
 
@@ -2695,13 +2422,13 @@ class TestReportOpening(unittest.TestCase):
 
 
 class TestReportFileProvenance(unittest.TestCase):
-    """One run writes one picks/slip pair, and the index names that run.
+    """One run writes one picks report, and the index names that run.
 
     A 1,521-match slate refreshes its live report every 50 matches.  Every
     refresh called ``stamped_path``, so one run left ~60 partial
-    ``picks_<ts>.html`` + ``slip_<ts>.html`` files, each a different
-    half-finished snapshot.  ``index.html`` then pointed at the newest partial
-    while ``latest``/``bettor`` belonged to an older completed run.
+    ``picks_<ts>.html`` files, each a different half-finished snapshot.
+    ``index.html`` then pointed at the newest partial while ``latest``
+    belonged to an older completed run.
     """
 
     RESULT = {
@@ -2721,14 +2448,7 @@ class TestReportFileProvenance(unittest.TestCase):
                                    auto_rebuild=False, stamp=False)
             self.assertEqual(first, again, "a progress refresh must reuse its file")
             self.assertEqual(sorted(p.name for p in d.glob("*.html")),
-                             ["progress.html", "progress_slip.html"])
-
-    def test_slip_pairs_with_its_picks_report(self):
-        from reliable_report import slip_path_for
-        self.assertEqual(slip_path_for(Path("predictions/picks_20261211_045110.html")).name,
-                         "slip_20261211_045110.html")
-        self.assertEqual(slip_path_for(Path("predictions/progress.html")).name,
-                         "progress_slip.html")
+                             ["progress.html"])
 
     def test_index_links_one_explicit_run(self):
         import reliable_report as R
@@ -2737,7 +2457,6 @@ class TestReportFileProvenance(unittest.TestCase):
             old = {
                 "picks": d / "picks_20260101_010101.html",
                 "card": d / "latest_20260101_010101.html",
-                "slip": d / "slip_20260101_010101.html",
             }
             for p in old.values():
                 p.write_text("x")
@@ -2747,8 +2466,7 @@ class TestReportFileProvenance(unittest.TestCase):
                 newer = p.with_name(p.name.replace("20260101_010101",
                                                    "20260202_020202"))
                 newer.write_text("newer")
-            R.write_index(d, picks=old["picks"], card=old["card"],
-                          slip=old["slip"])
+            R.write_index(d, picks=old["picks"], card=old["card"])
             idx = (d / "index.html").read_text()
             for p in old.values():
                 self.assertIn(p.name, idx)
@@ -2834,6 +2552,90 @@ class TestReportFiltersHotAndHTFT(unittest.TestCase):
         self.assertIn("ftRank > 2 || htRank > 2", card_src)
         import reliable_report as R
         self.assertIn("ftRank > 2 || htRank > 2", R._PICKS_FILTER_JS)
+
+
+class TestConsensusSlip(unittest.TestCase):
+    """consensus_<ts>.html: RELIABLE picks both reports agree on, hot leagues,
+    Medium-High+ confidence."""
+
+    @staticmethod
+    def _row(**kw):
+        row = {
+            "tier": "RELIABLE", "confidence": "High",
+            "home": "A", "away": "B", "league": "Testland",
+            "kickoff": "2026-12-12 12:00", "hot_7d": "hot",
+            "best": {"pick": "Home win", "market": "1X2", "is_primary": True,
+                     "confidence": "High", "odds": 1.80, "ev_pct": 5.0,
+                     "shown_prob": 0.55, "expected": 0.50, "lift_pts": 5.0},
+        }
+        row.update(kw)
+        return row
+
+    def test_qualifying_leg_is_priced(self):
+        import reliable_report as R
+        priced, unpriced, filtered = R.consensus_rows([self._row()])
+        self.assertEqual(len(priced), 1)
+        self.assertEqual(unpriced, [])
+        self.assertEqual(filtered, 0)
+
+    def test_unpriced_leg_is_separated(self):
+        import reliable_report as R
+        row = self._row()
+        row["best"]["odds"] = None
+        row["best"]["ev_pct"] = None
+        priced, unpriced, _ = R.consensus_rows([row])
+        self.assertEqual(priced, [])
+        self.assertEqual(len(unpriced), 1)
+
+    def test_cold_league_and_low_confidence_are_filtered(self):
+        import reliable_report as R
+        rows = [self._row(hot_7d="cold"),
+                self._row(confidence="Medium",
+                          best={**self._row()["best"], "confidence": "Medium"})]
+        priced, _, filtered = R.consensus_rows(rows)
+        self.assertEqual(priced, [])
+        self.assertEqual(filtered, 2)
+
+    def test_non_primary_and_non_reliable_never_qualify(self):
+        import reliable_report as R
+        rows = [self._row(tier="WATCH"),
+                self._row(best={**self._row()["best"], "is_primary": False})]
+        priced, unpriced, filtered = R.consensus_rows(rows)
+        self.assertEqual((priced, unpriced, filtered), ([], [], 0))
+
+    def test_stamped_report_writes_paired_consensus(self):
+        import reliable_report as R
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            path = R.write_report([dict(TestReportFiltersHotAndHTFT.RESULT)],
+                                  d / "picks.html", auto_rebuild=False)
+            self.assertTrue(path.name.startswith("picks_"))
+            consensus = d / path.name.replace("picks", "consensus", 1)
+            self.assertTrue(consensus.is_file())
+            self.assertIn("Consensus Picks", consensus.read_text())
+
+    def test_progress_write_never_stamps_a_consensus(self):
+        import reliable_report as R
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            R.write_report([dict(TestReportFiltersHotAndHTFT.RESULT)],
+                           d / "progress.html",
+                           auto_rebuild=False, stamp=False)
+            self.assertEqual(sorted(p.name for p in d.glob("*.html")),
+                             ["progress.html"])
+
+    def test_index_links_consensus_only_when_it_exists(self):
+        import reliable_report as R
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            picks = d / "picks_20260101_010101.html"
+            picks.write_text("x")
+            R.write_index(d, picks=picks, card=d / "latest_20260101_010101.html")
+            self.assertNotIn("consensus_20260101", (d / "index.html").read_text())
+            (d / "consensus_20260101_010101.html").write_text("x")
+            R.write_index(d, picks=picks, card=d / "latest_20260101_010101.html")
+            idx = (d / "index.html").read_text()
+            self.assertIn("consensus_20260101_010101.html", idx)
 
 
 class TestIdenticalOddsFlagWording(unittest.TestCase):
@@ -4325,7 +4127,7 @@ class TestPredictionConfigIntegrity(unittest.TestCase):
 
 
 class TestReportHonestyFixes(unittest.TestCase):
-    """Pin the xG formatting, config-loader, slip-link and green-highlight fixes."""
+    """Pin the xG formatting, config-loader and green-highlight fixes."""
 
     def test_reliable_report_formats_xg_as_decimals_and_falls_back_both_sides(self):
         import reliable_report as R
@@ -4358,20 +4160,6 @@ class TestReportHonestyFixes(unittest.TestCase):
         self.assertIn("publish_every", cfg)
         self.assertEqual(cfg["publish_every"], 50)
 
-    def test_write_slip_uses_explicit_card_path(self):
-        import reliable_report as R
-        with tempfile.TemporaryDirectory() as td:
-            d = Path(td)
-            (d / "latest_20260101_000000.html").write_text("stale")
-            slip = R.write_slip(
-                [], d / "slip_20261225_110951.html", stamp=False,
-                picks_path=d / "picks_20261225_110951.html",
-                card_path=d / "Violette_AC_20261225_110951.html",
-            )
-            text = slip.read_text()
-        self.assertIn("Violette_AC_20261225_110951.html", text)
-        self.assertNotIn("latest_20260101_000000.html", text)
-
     def test_gap_warning_is_plain_text_not_escaped_html(self):
         import reliable_report as R
         res = {
@@ -4389,24 +4177,11 @@ class TestReportHonestyFixes(unittest.TestCase):
         self.assertNotIn("<span", best["gap_warning"])
         self.assertNotIn("</span>", best["gap_warning"])
         self.assertNotIn("%pt", best["gap_warning"])
-        # Verify slip rendering never leaks escaped HTML tags
-        fake_row = {
-            "home": "Vitesse FC", "away": "Salitas",
-            "tier": R.TIER_RELIABLE, "confidence": "Medium-High",
-            "kickoff": "24/12/2026",
-            "best": {
-                "is_primary": True, "no_value": False, "pick": "Home win",
-                "market": "1X2", "odds": 1.80, "ev_pct": 15.2,
-                "shown_prob": 0.64, "expected": 0.435, "lift_pts": 20.5,
-                "confidence": "Medium-High",
-                "gap_warning": "model 64.0% vs market 49.8% (+14pt) — gaps this wide have measured as model error, not edge",
-            },
-        }
-        with tempfile.TemporaryDirectory() as td:
-            out = R.write_slip([fake_row], Path(td) / "slip.html", stamp=False)
-            html_out = out.read_text()
-        self.assertIn("(+14pt)", html_out)
-        self.assertNotIn("&lt;span", html_out)
+        # The picks report renders the warning as escaped plain text
+        import html as _h
+        cell = R._best_cell(best, _h.escape)
+        self.assertIn("gaps this wide have measured as model error", cell)
+        self.assertNotIn("&lt;span", cell)
 
     def test_agreement_and_high_conf_highlights_are_blue_not_green(self):
         import predict as P

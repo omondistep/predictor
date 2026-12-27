@@ -84,14 +84,6 @@ TIER_HELD = "HELD"
 # (up to +22pts), so a wide gap is disagreement to disclose, not value to sell.
 MODEL_MARKET_GAP_PTS = 10.0
 
-# Slip quality floor, measured on resolved RELIABLE history (34k matches):
-# Low-confidence RELIABLE picks hit 48.2% with -9.0% priced ROI — the weakest
-# published subgroup — and the thinnest measured-edge slice (<5pt) returned
-# -9.0% priced ROI while the 5-10pt slice was the only positive one (+0.5%).
-# The slip therefore requires Medium confidence or better and >=5pt lift.
-_SLIP_CONF_RANK = {"Near Certain": 4, "High": 3, "Medium-High": 2, "Medium": 1}
-SLIP_MIN_LIFT_PTS = 5.0
-
 _LEDGER_CACHE: Optional[dict] = None
 
 
@@ -1853,20 +1845,6 @@ def _best_cell(best: Optional[dict], esc) -> str:
 # Entry point
 # --------------------------------------------------------------------------
 
-def slip_path_for(picks_path: Path) -> Path:
-    """The slip that belongs to one picks report.
-
-    ``picks_<ts>.html`` pairs with ``slip_<ts>.html`` so both files describe
-    the same run.  The fixed ``progress.html`` live view pairs with
-    ``progress_slip.html``.  Pairing by name (rather than stamping the slip
-    separately) is what keeps a run from leaving two half-matching files.
-    """
-    name = picks_path.name
-    if "picks" in name:
-        return picks_path.with_name(name.replace("picks", "slip", 1))
-    return picks_path.with_name(f"{picks_path.stem}_slip{picks_path.suffix}")
-
-
 def write_report(results: Iterable[dict], out_path: Path, label: str = "run",
                  source: str = "", show_held: bool = True,
                  auto_rebuild: bool = True, stamp: bool = True,
@@ -1879,11 +1857,11 @@ def write_report(results: Iterable[dict], out_path: Path, label: str = "run",
     ``stamp=True`` gives the report a fresh timestamped name (a new file per
     completed run).  ``stamp=False`` writes exactly ``out_path`` and is used by
     the live progress view, which must refresh one file in place instead of
-    leaving a partial ``picks_*``/``slip_*`` pair every 50 matches.
+    leaving a partial ``picks_*`` snapshot every 50 matches.
 
     The index is deliberately *not* rewritten here: a progress write must not
     repoint ``index.html`` at a half-finished report, and the final write needs
-    the card/bettor paths to link one coherent run.  ``predict._write_html``
+    the card path to link one coherent run.  ``predict._write_html``
     calls :func:`write_index` once the whole run is on disk.
     """
     ledger = load_ledger()
@@ -1901,127 +1879,54 @@ def write_report(results: Iterable[dict], out_path: Path, label: str = "run",
     out_path.write_text(render_html(rows, ledger, {
         "label": label, "source": source, "show_held": show_held,
     }))
-    write_slip(rows, slip_path_for(out_path), stamp=False, picks_path=out_path,
-               card_path=card_path)
+    if stamp:
+        write_consensus(rows, out_path.with_name(
+            out_path.name.replace("picks", "consensus", 1)),
+            stamp=False, picks_path=out_path, card_path=card_path)
     return out_path
 
 
-INDEX_HTML = """<!DOCTYPE html>
+# --------------------------------------------------------------------------
+# Consensus slip: picks both reports agree on, from hot leagues
+# --------------------------------------------------------------------------
+
+_CONSENSUS_CONF_RANK = {"Near Certain": 0, "High": 1, "Medium-High": 2,
+                        "Medium": 3, "Low": 4}
+_CONSENSUS_MIN_CONF = "Medium-High"
+
+
+def consensus_rows(rows: List[dict]) -> tuple:
+    """The legs that make the consensus slip: ``(priced, unpriced, filtered)``.
+
+    A fixture qualifies when the picks report's featured best bet is the same
+    market + selection the card view leads with (``is_primary`` — the two
+    reports independently agree), the pick is RELIABLE tier, the league's 7d
+    rating is ``hot`` (the same rule ``--hot-leagues`` uses), and confidence
+    is Medium-High or better.  Legs whose prices failed ``odds_guard`` cannot
+    have their EV verified and are returned separately.
+    """
+    priced, unpriced, filtered = [], [], 0
+    for r in rows:
+        best = r.get("best")
+        if (r["tier"] != TIER_RELIABLE or not best or best.get("no_value")
+                or not best.get("is_primary")):
+            continue
+        conf = best.get("confidence") or r["confidence"]
+        if (r.get("hot_7d") != "hot"
+                or _CONSENSUS_CONF_RANK.get(conf, 99)
+                > _CONSENSUS_CONF_RANK[_CONSENSUS_MIN_CONF]):
+            filtered += 1
+            continue
+        (priced if best.get("odds") is not None else unpriced).append(r)
+    return priced, unpriced, filtered
+
+
+CONSENSUS_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Predictions</title>
-<style>
-* { margin:0; padding:0; box-sizing:border-box; }
-body { font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
-       background:#0f172a; color:#e2e8f0; padding:20px; }
-h1 { font-size:1.4rem; margin-bottom:4px; }
-.sub { color:#94a3b8; font-size:0.85rem; margin-bottom:22px; max-width:62ch; line-height:1.5; }
-.card { display:block; max-width:34rem; padding:16px 18px; border:1px solid #334155;
-        border-left:4px solid #22c55e; border-radius:8px; text-decoration:none;
-        color:inherit; background:#1e293b; }
-.card:hover { border-color:#22c55e; }
-.card b { display:block; font-size:1.05rem; margin-bottom:5px; color:#f1f5f9; }
-.card span { color:#94a3b8; font-size:0.82rem; line-height:1.5; display:block; }
-code { background:#1e293b; border:1px solid #334155; border-radius:4px;
-       padding:1px 5px; font-size:0.85em; }
-</style>
-</head>
-<body>
-<h1>&#9917; Predictions</h1>
-<p class="sub">Every prediction run writes three files: <code>picks.html</code>
-(the gated report), the full card view (<code>latest.html</code>, or
-<code>&lt;Team&gt;.html</code> for a single match), and <code>slip.html</code>
-(the RELIABLE consensus subset).
-picks.html is gated on measured historical performance, not
-on the model's own stated probability: every pick is shown with how often that
-exact selection has actually landed, and picks with no edge over their base rate
-are not recommended.</p>
-
-<a class="card" href="__PICKS_HREF__">
-  <b>__PICKS__ &mdash; the report</b>
-  <span>RELIABLE / WATCH / HELD tiers, calibration-adjusted probabilities,
-  measured hit rate vs base rate per pick, plus a best bet ranked across
-  markets by validated EV.</span>
-</a>
-
-<a class="card" href="__CARD_HREF__" style="margin-top:12px;">
-  <b>__CARD__ &mdash; the full card view</b>
-  <span>Every fixture as a card with confidence, reasoning, filters and the
-  model's stated probabilities (single-match runs write this as
-  <code>&lt;Team&gt;_&lt;timestamp&gt;.html</code>).</span>
-</a>
-
-
-<a class="card" href="__SLIP_HREF__" style="margin-top:12px;">
-  <b>__SLIP__ &mdash; consensus slip</b>
-  <span>Only picks where __PICKS__ (RELIABLE gate) and __CARD__ (model synthesis) independently agree on the same market and side.</span>
-</a>
-
-<p class="sub" style="margin-top:22px">The remaining per-angle views
-(<code>best</code>, <code>consistent</code>, <code>high80</code>,
-<code>bankers</code>, <code>batch_NNN</code>) each reprint the model's stated
-probability with no statement of how often that kind of pick actually lands.
-They are not written by default &mdash; regenerate them with
-<code>pr --all-reports links.txt</code> if you want them.</p>
-</body>
-</html>
-"""
-
-
-def _latest_stamp(pred_dir: Path, base: str) -> Optional[Path]:
-    """Latest timestamped report in ``pred_dir`` whose stem starts with ``base``.
-
-    e.g. ``base="picks"`` -> newest ``predictions/picks_<ts>.html``.
-    """
-    return latest_stamp(pred_dir, base)
-
-
-def write_index(pred_dir: Path,
-                picks: Optional[Path] = None,
-                card: Optional[Path] = None,
-                
-                slip: Optional[Path] = None) -> Path:
-    """Point ``predictions/index.html`` at one coherent, completed run.
-
-    predictions/ is gitignored, so this is generated alongside the report
-    rather than committed -- a fresh clone gets it on its first run.
-
-    The report files themselves are timestamped per run, so an explicit path
-    (when the caller knows which run it just wrote) is preferred over "newest
-    file on disk": a progress refresh or an interrupted run must never become
-    the index target, and the three links must not be mixed across runs.  With
-    no explicit paths this falls back to the newest timestamped file of each
-    type, which is only correct for a finished run.
-    """
-    picks_file = picks or _latest_stamp(pred_dir, "picks") or pred_dir / "picks.html"
-    card_file = card or _latest_stamp(pred_dir, "latest") or pred_dir / "latest.html"
-    slip_file = slip or _latest_stamp(pred_dir, "slip") or pred_dir / "slip.html"
-
-    p = pred_dir / "index.html"
-    html_out = (
-        INDEX_HTML
-        .replace("__PICKS_HREF__", picks_file.name)
-        .replace("__CARD_HREF__", card_file.name)
-        .replace("__SLIP_HREF__", slip_file.name)
-        .replace("__PICKS__", picks_file.name)
-        .replace("__CARD__", card_file.name)
-        .replace("__SLIP__", slip_file.name)
-        .replace("<code>picks.html</code>", f"<code>{picks_file.name}</code>")
-        .replace("<code>latest.html</code>", f"<code>{card_file.name}</code>")
-        .replace("Generated from picks.html", f"Generated from {picks_file.name}")
-    )
-    p.write_text(html_out)
-    return p
-
-
-SLIP_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Consensus Slip</title>
+<title>Consensus Picks</title>
 <style>
 * { margin:0; padding:0; box-sizing:border-box; }
 body { font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif; background:#0b1220; color:#e2e8f0; padding:24px; }
@@ -2050,67 +1955,43 @@ tr:hover td { background:#16233a; }
 .acca b { color:#e2e8f0; }
 .prob { font-variant-numeric:tabular-nums; }
 .conf { display:inline-block; padding:2px 8px; border-radius:4px; font-size:.72rem; font-weight:600; color:#fff; }
-.c-mh { background:#eab308; } .c-m { background:#f97316; } .c-h { background:#3b82f6; }
+.c-mh { background:#eab308; } .c-h { background:#3b82f6; } .c-nc { background:#8b5cf6; }
 .foot { margin-top:24px; padding-top:14px; border-top:1px solid #1e293b; color:#64748b; font-size:.75rem; }
 .empty { background:#111c2e; border:1px solid #1e293b; border-radius:8px; padding:24px; text-align:center; color:#94a3b8; }
 </style>
 </head>
 <body>
 <div class="wrap">
-<h1>&#127919; Consensus Slip</h1>
-<p class="sub">Only picks where <b>picks.html</b> (RELIABLE gate) and <b>latest.html</b> (model synthesis) independently agree on the same market and side</p>
+<h1>&#127919; Consensus Picks</h1>
+<p class="sub">RELIABLE picks from <b>hot leagues</b> at <b>Medium-High confidence or better</b> where <b>__PICKS__</b> and <b>__CARD__</b> independently agree on the same market and side</p>
 <div class="legend">
   <span><span class="badge b-rel">RELIABLE</span> &ge;200 historical matches, beats base rate by &ge;2pt</span>
   <span><span class="badge b-agree">CONSENSUS</span> both reports pick same market + side</span>
+  <span>&#128293; league hot over the last 7 days</span>
 </div>
-<div class="note"><b>What counts as agreement:</b> the gated report (<code>picks.html</code>) and the raw model report (<code>latest.html</code>) must independently land on the <b>same market and same selection</b> for the same fixture. Only RELIABLE-tier picks are included &mdash; and only those at <b>Medium confidence or better with &ge;5pt model lift</b>: measured on resolved history, Low-confidence RELIABLE picks hit 48.2% (the weakest published subgroup) and thin-edge legs returned the worst priced ROI. Legs whose prices fail validation are listed separately because their EV cannot be verified.</div>
+<div class="note"><b>What counts:</b> the gated report (<code>__PICKS__</code>) and the card view (<code>__CARD__</code>) must independently land on the <b>same market and same selection</b> for the same fixture, the fixture's league must be <b>hot</b> on the 7-day rating, and confidence must be <b>Medium-High or better</b>. Only RELIABLE-tier picks are included. Legs whose prices fail validation are listed separately because their EV cannot be verified.</div>
 __TABLE__
-<div class="foot">Generated from picks.html RELIABLE tier where the best bet matches the model's primary pick. Model probabilities are calibration-adjusted. Base rates from data/reliability.json.<br><b>Read this as a hit-rate shortlist, not a profit claim:</b> priced RELIABLE history returns roughly &minus;5% ROI at bookmaker prices (vig included) &mdash; the edge over base rate is real but does not by itself clear the margin. EV is model disagreement with the price, which history measures as model error where the two diverge widely.</div>
+<div class="foot">Generated from __PICKS__ RELIABLE rows whose best bet is also the card view's primary pick, in hot leagues at Medium-High+ confidence. Model probabilities are calibration-adjusted. Base rates from data/reliability.json.<br><b>Read this as a hit-rate shortlist, not a profit claim:</b> priced RELIABLE history returns roughly &minus;5% ROI at bookmaker prices (vig included) &mdash; the edge over base rate is real but does not by itself clear the margin. EV is model disagreement with the price, which history measures as model error where the two diverge widely.</div>
 </div>
 </body>
 </html>
 """
 
 
-def write_slip(rows: List[dict], out_path: Path, stamp: bool = True,
-               picks_path: Optional[Path] = None,
-               card_path: Optional[Path] = None) -> Path:
-    """Write the timestamped consensus slip for this run (beside the picks report).
+def write_consensus(rows: List[dict], out_path: Path, stamp: bool = True,
+                    picks_path: Optional[Path] = None,
+                    card_path: Optional[Path] = None) -> Path:
+    """Write the timestamped consensus picks file for this run.
 
-    A row qualifies when it is RELIABLE tier, has a best bet that is not
-    ``no_value``, that best bet matches the row's primary market+pick
-    (which is what latest_<ts>.html shows), and it clears the slip floor:
-    Medium confidence or better and >= ``SLIP_MIN_LIFT_PTS`` model lift.
-    Legs split into priced (odds passed ``odds_guard``) and unpriced
-    (EV cannot be verified) tables.
-
-    ``stamp=False`` writes exactly ``out_path``; :func:`write_report` uses it
-    to pair the slip with the picks report it just wrote.  ``picks_path`` names
-    that report in the slip's prose (it is otherwise derived from ``out_path``).
+    See :func:`consensus_rows` for the qualification rule.  ``stamp=False``
+    writes exactly ``out_path`` (used by :func:`write_report`, which has
+    already stamped the picks name the consensus pairs with).
     """
-    priced_legs, unpriced_legs, n_filtered = [], [], 0
-    for r in rows:
-        if r["tier"] != TIER_RELIABLE:
-            continue
-        best = r.get("best")
-        if not best or best.get("no_value"):
-            continue
-        # best bet must match primary pick (= what latest_<ts>.html shows)
-        if not best.get("is_primary"):
-            continue
-        # Slip floor: Medium confidence or better and >=5pt model lift.
-        conf = best.get("confidence") or r["confidence"]
-        lift = best.get("lift_pts")
-        if (_SLIP_CONF_RANK.get(conf, 0) < _SLIP_CONF_RANK["Medium"]
-                or lift is None or lift < SLIP_MIN_LIFT_PTS):
-            n_filtered += 1
-            continue
-        # A leg whose price failed odds_guard cannot have its EV verified —
-        # it is shown separately, never mixed into the priced slip.
-        (priced_legs if best.get("odds") is not None else unpriced_legs).append(r)
+    priced_legs, unpriced_legs, n_filtered = consensus_rows(rows)
 
     def _leg_table(legs, start):
-        conf_cls = {"High": "c-h", "Medium-High": "c-mh", "Medium": "c-m"}
+        conf_cls = {"Near Certain": "c-nc", "High": "c-h",
+                    "Medium-High": "c-mh"}
         rows_html = []
         for i, r in enumerate(legs, start):
             best = r["best"]
@@ -2122,14 +2003,17 @@ def write_slip(rows: List[dict], out_path: Path, stamp: bool = True,
             lift = f'+{best["lift_pts"]:.1f}pt' if best.get("lift_pts") is not None else "—"
             conf = best.get("confidence") or r["confidence"]
             cc = conf_cls.get(conf, "")
-            conf_html = f'<span class="conf {cc}">{html.escape(conf)}</span>' if cc else html.escape(conf)
+            conf_html = (f'<span class="conf {cc}">{html.escape(conf)}</span>'
+                         if cc else html.escape(conf))
             warn = (f'<div class="warn">{html.escape(best["gap_warning"])}</div>'
                     if best.get("gap_warning") else "")
             note = (f'<div class="warn">{html.escape(best["note"])}</div>'
                     if best.get("note") and not best.get("odds") else "")
             rows_html.append(
                 f'<tr><td>{i}</td>'
-                f'<td><b>{html.escape(r["home"])} v {html.escape(r["away"])}</b>{warn}{note}</td>'
+                f'<td><b>{html.escape(r["home"])} v {html.escape(r["away"])}</b>'
+                f'<div class="tiny muted">{html.escape(str(r.get("league") or ""))}</div>'
+                f'{warn}{note}</td>'
                 f'<td class="pick">{html.escape(best["pick"])}</td>'
                 f'<td>{html.escape(best["market"])}</td>'
                 f'<td class="odds">{odds}</td>'
@@ -2172,37 +2056,152 @@ def write_slip(rows: List[dict], out_path: Path, stamp: bool = True,
                 f'&mdash; approximate: legs are treated as independent.</p>')
     if unpriced_legs:
         parts.append('<h2 class="slip-h">Unpriced consensus &mdash; EV cannot be verified</h2>')
-        parts.append('<p class="sub2">These legs cleared the RELIABLE + confidence + lift '
-                     'floor but their prices failed validation (or the feed carries none), '
-                     'so no EV can be quoted. Informational only.</p>')
+        parts.append('<p class="sub2">These legs cleared the RELIABLE + hot-league + '
+                     'Medium-High confidence floor but their prices failed validation '
+                     '(or the feed carries none), so no EV can be quoted. '
+                     'Informational only.</p>')
         parts.append(_leg_table(unpriced_legs, len(priced_legs) + 1))
     if n_filtered:
         parts.append(
             f'<p class="filtered">{n_filtered} further RELIABLE consensus pick(s) excluded '
-            f'by the slip floor (confidence below Medium or lift under '
-            f'{SLIP_MIN_LIFT_PTS:.0f}pt).</p>')
+            f'by the floor (league not hot, or confidence below {_CONSENSUS_MIN_CONF}).</p>')
     table = "".join(parts) if parts else (
         '<div class="empty">No consensus picks this run &mdash; no RELIABLE fixture '
-        'cleared the slip floor (Medium+ confidence, &ge;5pt lift).</div>'
+        'in a hot league cleared Medium-High confidence with both reports agreeing.</div>'
     )
 
-    if stamp:
-        out = stamped_path(out_path.parent / "slip.html")
-    else:
-        out = out_path
+    out = stamped_path(out_path) if stamp else out_path
     out.parent.mkdir(parents=True, exist_ok=True)
     source_name = (picks_path or out_path).name
     card = card_path or latest_stamp(out_path.parent, "latest") or out_path.parent / "latest.html"
     out.write_text(
-        SLIP_HTML
+        CONSENSUS_HTML
         .replace("__TABLE__", table)
-        .replace("<b>picks.html</b>", f"<b>{source_name}</b>")
-        .replace("<b>latest.html</b>", f"<b>{card.name}</b>")
-        .replace("(<code>picks.html</code>)", f"(<code>{source_name}</code>)")
-        .replace("(<code>latest.html</code>)", f"(<code>{card.name}</code>)")
-        .replace("Generated from picks.html", f"Generated from {source_name}")
+        .replace("__PICKS__", source_name)
+        .replace("__CARD__", card.name)
     )
     return out
+
+
+INDEX_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Predictions</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+       background:#0f172a; color:#e2e8f0; padding:20px; }
+h1 { font-size:1.4rem; margin-bottom:4px; }
+.sub { color:#94a3b8; font-size:0.85rem; margin-bottom:22px; max-width:62ch; line-height:1.5; }
+.card { display:block; max-width:34rem; padding:16px 18px; border:1px solid #334155;
+        border-left:4px solid #22c55e; border-radius:8px; text-decoration:none;
+        color:inherit; background:#1e293b; }
+.card:hover { border-color:#22c55e; }
+.card b { display:block; font-size:1.05rem; margin-bottom:5px; color:#f1f5f9; }
+.card span { color:#94a3b8; font-size:0.82rem; line-height:1.5; display:block; }
+code { background:#1e293b; border:1px solid #334155; border-radius:4px;
+       padding:1px 5px; font-size:0.85em; }
+</style>
+</head>
+<body>
+<h1>&#9917; Predictions</h1>
+<p class="sub">Every prediction run writes <code>picks.html</code>
+(the gated report) and the full card view (<code>latest.html</code>, or
+<code>&lt;Team&gt;.html</code> for a single match), plus a
+<code>consensus_*.html</code> slip when RELIABLE picks from hot leagues at
+Medium-High+ confidence appear in both.
+picks.html is gated on measured historical performance, not
+on the model's own stated probability: every pick is shown with how often that
+exact selection has actually landed, and picks with no edge over their base rate
+are not recommended.</p>
+
+<a class="card" href="__PICKS_HREF__">
+  <b>__PICKS__ &mdash; the report</b>
+  <span>RELIABLE / WATCH / HELD tiers, calibration-adjusted probabilities,
+  measured hit rate vs base rate per pick, plus a best bet ranked across
+  markets by validated EV.</span>
+</a>
+
+<a class="card" href="__CARD_HREF__" style="margin-top:12px;">
+  <b>__CARD__ &mdash; the full card view</b>
+  <span>Every fixture as a card with confidence, reasoning, filters and the
+  model's stated probabilities (single-match runs write this as
+  <code>&lt;Team&gt;_&lt;timestamp&gt;.html</code>).</span>
+</a>
+
+__CONSENSUS_CARD__
+
+
+<p class="sub" style="margin-top:22px">The remaining per-angle views
+(<code>best</code>, <code>consistent</code>, <code>high80</code>,
+<code>bankers</code>, <code>batch_NNN</code>) each reprint the model's stated
+probability with no statement of how often that kind of pick actually lands.
+They are not written by default &mdash; regenerate them with
+<code>pr --all-reports links.txt</code> if you want them.</p>
+</body>
+</html>
+"""
+
+
+def _latest_stamp(pred_dir: Path, base: str) -> Optional[Path]:
+    """Latest timestamped report in ``pred_dir`` whose stem starts with ``base``.
+
+    e.g. ``base="picks"`` -> newest ``predictions/picks_<ts>.html``.
+    """
+    return latest_stamp(pred_dir, base)
+
+
+def write_index(pred_dir: Path,
+                picks: Optional[Path] = None,
+                card: Optional[Path] = None) -> Path:
+    """Point ``predictions/index.html`` at one coherent, completed run.
+
+    predictions/ is gitignored, so this is generated alongside the report
+    rather than committed -- a fresh clone gets it on its first run.
+
+    The report files themselves are timestamped per run, so an explicit path
+    (when the caller knows which run it just wrote) is preferred over "newest
+    file on disk": a progress refresh or an interrupted run must never become
+    the index target, and the two links must not be mixed across runs.  With
+    no explicit paths this falls back to the newest timestamped file of each
+    type, which is only correct for a finished run.
+    """
+    picks_file = picks or _latest_stamp(pred_dir, "picks") or pred_dir / "picks.html"
+    card_file = card or _latest_stamp(pred_dir, "latest") or pred_dir / "latest.html"
+
+    # The consensus slip pairs with the picks report by timestamped name; it
+    # only exists when that run produced qualifying legs.
+    consensus_file = None
+    if picks_file.name.startswith("picks_"):
+        cand = pred_dir / picks_file.name.replace("picks", "consensus", 1)
+        if cand.is_file() and not cand.is_symlink():
+            consensus_file = cand
+    consensus_card = ""
+    if consensus_file is not None:
+        consensus_card = (
+            f'<a class="card" href="{consensus_file.name}" '
+            'style="margin-top:12px;">\n'
+            f'  <b>{consensus_file.name} &mdash; the consensus slip</b>\n'
+            '  <span>RELIABLE picks from hot leagues at Medium-High+ '
+            'confidence where both reports agree on the same selection.</span>\n'
+            '</a>')
+
+    p = pred_dir / "index.html"
+    html_out = (
+        INDEX_HTML
+        .replace("__PICKS_HREF__", picks_file.name)
+        .replace("__CARD_HREF__", card_file.name)
+        .replace("__PICKS__", picks_file.name)
+        .replace("__CARD__", card_file.name)
+        .replace("__CONSENSUS_CARD__", consensus_card)
+        .replace("<code>picks.html</code>", f"<code>{picks_file.name}</code>")
+        .replace("<code>latest.html</code>", f"<code>{card_file.name}</code>")
+        .replace("Generated from picks.html", f"Generated from {picks_file.name}")
+    )
+    p.write_text(html_out)
+    return p
 
 
 def summarise(rows: List[dict]) -> str:
