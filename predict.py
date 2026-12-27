@@ -6308,13 +6308,323 @@ def _three_way_1x2_text(r) -> str:
     return f'<span style="color:#cbd5e1;">{" · ".join(parts)}</span>'
 
 
+_FORM_LETTER_COLORS = {"W": "#22c55e", "D": "#facc15", "L": "#ef4444"}
+_FORM_LETTER_ANSI = {"W": "\033[32m", "D": "\033[33m", "L": "\033[31m"}
+_POSITION_TIER_COLORS = {"top": "#22c55e", "mid": "#facc15", "bottom": "#ef4444"}
+_POSITION_TIER_ANSI = {"top": "\033[1;32m", "mid": "\033[1;33m", "bottom": "\033[1;31m"}
+
+
+def _positive_int(value):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _league_position_tier(pos, league_size):
+    size = _positive_int(league_size)
+    if pos is None or size is None or size < 2:
+        return None
+    ratio = pos / size
+    if ratio <= 1 / 3:
+        return "top"
+    if ratio <= 2 / 3:
+        return "mid"
+    return "bottom"
+
+
+def _last_six_form(value) -> str:
+    return "".join(ch for ch in str(value or "").upper() if ch in "WDL")[:6]
+
+
+def _position_token_text(pos) -> str:
+    return f"Pos {pos}" if pos is not None else "—"
+
+
+def _team_context_lines(r) -> list:
+    """Plain-text table/form/H2H-upset lines for the quick read."""
+    lines = []
+    home_pos = _positive_int(r.get("home_pos"))
+    away_pos = _positive_int(r.get("away_pos"))
+    if home_pos is not None or away_pos is not None:
+        lines.append((
+            "position",
+            f"Table: {r.get('home', '')} {_position_token_text(home_pos)} • "
+            f"{r.get('away', '')} {_position_token_text(away_pos)}",
+        ))
+
+    home_form = _last_six_form(r.get("home_form"))
+    away_form = _last_six_form(r.get("away_form"))
+    if home_form or away_form:
+        lines.append((
+            "form",
+            f"Form (last 6): {r.get('home', '')} {home_form or '—'} • "
+            f"{r.get('away', '')} {away_form or '—'}",
+        ))
+
+    upset = _h2h_upset_text(r)
+    if upset:
+        lines.append(("h2h", upset))
+    return lines
+
+
+def _position_token_ansi(pos, league_size) -> str:
+    if pos is None:
+        return "\033[0;90m—\033[0m"
+    tier = _league_position_tier(pos, league_size)
+    color = _POSITION_TIER_ANSI.get(tier, "\033[36m")
+    return f"{color}Pos {pos}\033[0m"
+
+
+def _position_line_ansi(r) -> str:
+    home_pos = _positive_int(r.get("home_pos"))
+    away_pos = _positive_int(r.get("away_pos"))
+    league_size = r.get("league_size")
+    return (f"Table: {r.get('home', '')} "
+            f"{_position_token_ansi(home_pos, league_size)} • "
+            f"{r.get('away', '')} {_position_token_ansi(away_pos, league_size)}")
+
+
+def _form_sequence_ansi(sequence: str) -> str:
+    if not sequence:
+        return "\033[0;90m—\033[0m"
+    return "".join(f"{_FORM_LETTER_ANSI.get(ch, '\033[0m')}{ch}\033[0m"
+                   for ch in sequence)
+
+
+def _form_line_ansi(r) -> str:
+    home_form = _last_six_form(r.get("home_form"))
+    away_form = _last_six_form(r.get("away_form"))
+    return (f"Form (last 6): {r.get('home', '')} {_form_sequence_ansi(home_form)} • "
+            f"{r.get('away', '')} {_form_sequence_ansi(away_form)}")
+
+
+def _position_token_html(pos, league_size) -> str:
+    if pos is None:
+        return '<span style="color:#64748b">—</span>'
+    tier = _league_position_tier(pos, league_size)
+    color = _POSITION_TIER_COLORS.get(tier, "#67e8f9")
+    return f'<span style="color:{color};font-weight:700">Pos {pos}</span>'
+
+
+def _position_line_html(r) -> str:
+    home_pos = _positive_int(r.get("home_pos"))
+    away_pos = _positive_int(r.get("away_pos"))
+    league_size = r.get("league_size")
+    return (f"Table: {_escape_html(str(r.get('home', '')))} "
+            f"{_position_token_html(home_pos, league_size)} • "
+            f"{_escape_html(str(r.get('away', '')))} "
+            f"{_position_token_html(away_pos, league_size)}")
+
+
+def _form_sequence_html(sequence: str) -> str:
+    if not sequence:
+        return '<span style="color:#64748b">—</span>'
+    return "".join(
+        f'<span style="color:{_FORM_LETTER_COLORS[ch]};font-weight:700">{ch}</span>'
+        for ch in sequence
+    )
+
+
+def _form_line_html(r) -> str:
+    home_form = _last_six_form(r.get("home_form"))
+    away_form = _last_six_form(r.get("away_form"))
+    return (f"Form (last 6): {_escape_html(str(r.get('home', '')))} "
+            f"{_form_sequence_html(home_form)} • "
+            f"{_escape_html(str(r.get('away', '')))} "
+            f"{_form_sequence_html(away_form)}")
+
+
+def _float_or_none(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _date_year(value):
+    match = re.search(r"(\d{4})", str(value or ""))
+    return int(match.group(1)) if match else None
+
+
+def _win_share(home_value, away_value):
+    home = _float_or_none(home_value)
+    away = _float_or_none(away_value)
+    if home is None or away is None or (home + away) <= 0:
+        return None
+    return home / (home + away)
+
+
+def _add_win_share(scores, home_value, away_value):
+    share = _win_share(home_value, away_value)
+    if share is None or share < 0.60:
+        return
+    side = "home" if share > 0.5 else "away"
+    weight = min(2.0, 1.0 + (share - 0.60) * 2.5)
+    scores[side] += weight
+
+
+def _stronger_side(r) -> str | None:
+    """Best-effort stronger side for the matchup, or None when unclear.
+
+    Combines table position, market/Forebet/model win shares and recent form so
+    a single noisy source cannot declare a mismatch on its own.
+    """
+    scores = {"home": 0.0, "away": 0.0}
+
+    home_pos = _positive_int(r.get("home_pos"))
+    away_pos = _positive_int(r.get("away_pos"))
+    league_size = _positive_int(r.get("league_size"))
+    if (home_pos is not None and away_pos is not None and league_size is not None
+            and home_pos != away_pos):
+        gap = abs(home_pos - away_pos)
+        if gap >= 3:
+            scores["home" if home_pos < away_pos else "away"] += min(2.0, gap / 3.0)
+
+    odds_home = _float_or_none(r.get("odds_home"))
+    odds_away = _float_or_none(r.get("odds_away"))
+    if odds_home and odds_away and odds_home > 1 and odds_away > 1:
+        _add_win_share(scores, 1 / odds_home, 1 / odds_away)
+
+    forebet_pct = r.get("forebet_pct")
+    if isinstance(forebet_pct, (list, tuple)) and len(forebet_pct) >= 3:
+        _add_win_share(scores, forebet_pct[0], forebet_pct[2])
+
+    ml = r.get("_ml") or {}
+    ml_home = _float_or_none(ml.get("ml_prob_home"))
+    ml_away = _float_or_none(ml.get("ml_prob_away"))
+    if ml_home is None or ml_away is None:
+        poisson = r.get("_poisson_probs") or ()
+        if len(poisson) >= 3:
+            ml_home = _float_or_none(poisson[0])
+            ml_away = _float_or_none(poisson[2])
+    if ml_home is not None and ml_away is not None:
+        _add_win_share(scores, ml_home, ml_away)
+
+    home_form = _last_six_form(r.get("home_form"))
+    away_form = _last_six_form(r.get("away_form"))
+    if len(home_form) >= 3 and len(away_form) >= 3:
+        home_ppg = _ppg(home_form)
+        away_ppg = _ppg(away_form)
+        if abs(home_ppg - away_ppg) >= 1.0:
+            scores["home" if home_ppg > away_ppg else "away"] += 1.0
+
+    if scores["home"] >= 2.3 and scores["home"] - scores["away"] >= 1.0:
+        return "home"
+    if scores["away"] >= 2.3 and scores["away"] - scores["home"] >= 1.0:
+        return "away"
+    return None
+
+
+def _h2h_upset_context(r):
+    """Same-calendar-year H2H upsets by the weaker side, when one exists."""
+    year = _date_year(r.get("date"))
+    details = r.get("h2h_details") or []
+    if year is None or not details:
+        return None
+    stronger = _stronger_side(r)
+    if not stronger:
+        return None
+
+    weaker = "away" if stronger == "home" else "home"
+    wanted_result = "L" if stronger == "home" else "W"
+    upsets = []
+    for detail in details:
+        if _date_year(detail.get("date")) != year or detail.get("result") != wanted_result:
+            continue
+        goals_for = _float_or_none(detail.get("goals_for"))
+        goals_against = _float_or_none(detail.get("goals_against"))
+        if goals_for is None or goals_against is None:
+            continue
+        if weaker == "home":
+            weaker_goals, stronger_goals = goals_for, goals_against
+        else:
+            weaker_goals, stronger_goals = goals_against, goals_for
+        upsets.append({
+            "date": detail.get("date") or "",
+            "score": f"{int(weaker_goals)}-{int(stronger_goals)}",
+        })
+    if not upsets:
+        return None
+    return {
+        "year": year,
+        "stronger": stronger,
+        "weaker": weaker,
+        "count": len(upsets),
+        "latest": upsets[-1],
+    }
+
+
+def _h2h_short_date(value) -> str:
+    text = str(value or "")
+    parts = text.split("/")
+    if len(parts) == 3:
+        return f"{parts[0]}/{parts[1]}"
+    return text
+
+
+def _h2h_upset_text(r) -> str | None:
+    ctx = _h2h_upset_context(r)
+    if not ctx:
+        return None
+    stronger_name = r.get("home" if ctx["stronger"] == "home" else "away", "")
+    weaker_name = r.get("home" if ctx["weaker"] == "home" else "away", "")
+    latest = ctx["latest"]
+    date = _h2h_short_date(latest["date"])
+    if ctx["count"] == 1:
+        return (f"H2H {ctx['year']}: weaker side {weaker_name} upset "
+                f"{stronger_name} {latest['score']} ({date})")
+    return (f"H2H {ctx['year']}: weaker side {weaker_name} has {ctx['count']} "
+            f"upsets vs {stronger_name} (latest {latest['score']} {date})")
+
+
+def _h2h_upset_line_ansi(r) -> str:
+    ctx = _h2h_upset_context(r)
+    if not ctx:
+        return ""
+    stronger_name = r.get("home" if ctx["stronger"] == "home" else "away", "")
+    weaker_name = r.get("home" if ctx["weaker"] == "home" else "away", "")
+    latest = ctx["latest"]
+    date = _h2h_short_date(latest["date"])
+    prefix = f"\033[1;36mH2H {ctx['year']}:\033[0m weaker side "
+    upset = f"\033[1;33mupset\033[0m " if ctx["count"] == 1 else f"\033[1;33mhas {ctx['count']} upsets vs\033[0m "
+    if ctx["count"] == 1:
+        return (prefix + f"\033[1;32m{weaker_name}\033[0m {upset}"
+                f"\033[1;31m{stronger_name}\033[0m {latest['score']} ({date})")
+    return (prefix + f"\033[1;32m{weaker_name}\033[0m {upset}"
+            f"\033[1;31m{stronger_name}\033[0m (latest {latest['score']} {date})")
+
+
+def _h2h_upset_line_html(r) -> str:
+    ctx = _h2h_upset_context(r)
+    if not ctx:
+        return ""
+    stronger_name = _escape_html(str(r.get("home" if ctx["stronger"] == "home" else "away", "")))
+    weaker_name = _escape_html(str(r.get("home" if ctx["weaker"] == "home" else "away", "")))
+    latest = ctx["latest"]
+    date = _escape_html(_h2h_short_date(latest["date"]))
+    prefix = (f'<span style="color:#67e8f9;font-weight:700">H2H {ctx["year"]}:</span> '
+              "weaker side ")
+    if ctx["count"] == 1:
+        middle = f'<span style="color:#22c55e;font-weight:700">{weaker_name}</span> upset '
+        tail = (f'<span style="color:#ef4444;font-weight:700">{stronger_name}</span> '
+                f'<span style="color:#e2e8f0">{latest["score"]} ({date})</span>')
+    else:
+        middle = f'<span style="color:#22c55e;font-weight:700">{weaker_name}</span> '
+        tail = (f'has <span style="color:#facc15;font-weight:700">{ctx["count"]}</span> upsets vs '
+                f'<span style="color:#ef4444;font-weight:700">{stronger_name}</span> '
+                f'<span style="color:#e2e8f0">(latest {latest["score"]} {date})</span>')
+    return prefix + middle + tail
+
+
 def _compact_match_lines(r, index):
     """The card view's terminal-style quick read for one match.
 
-    Order and wording follow the text summary ``pr`` prints -- league context,
-    flags, result, pick -- so the HTML leads with the same story the terminal
-    told.  The terminal keeps its ANSI styling inline; this returns plain text
-    as ``(kind, text)`` so the HTML renderer can own its markup.
+    Order and wording follow the text summary ``pr`` prints -- league/team
+    context, flags, result, pick -- so the HTML leads with the same story the
+    terminal told.  The terminal keeps its ANSI styling inline; this returns
+    plain text as ``(kind, text)`` so the HTML renderer can own its markup.
     """
     lines = []
 
@@ -6338,6 +6648,8 @@ def _compact_match_lines(r, index):
         if mkt_parts:
             text += f" | {' '.join(mkt_parts)}"
         lines.append(("league", text))
+
+    lines.extend(_team_context_lines(r))
 
     for rf in r.get("_red_flags") or []:
         severity = rf.get("severity")
@@ -7137,7 +7449,15 @@ def _write_html(results, all_urls, compare_forebet, high_only,
                 rating = (r.get("league_recent") or {}).get("rating")
                 if rating in ("hot", "warm", "cold"):
                     cls += f" {rating}"
-            parts.append(f'<div class="{cls}">{_escape_html(text)}</div>')
+            if kind == "position":
+                content = _position_line_html(r)
+            elif kind == "form":
+                content = _form_line_html(r)
+            elif kind == "h2h":
+                content = _h2h_upset_line_html(r)
+            else:
+                content = _escape_html(text)
+            parts.append(f'<div class="{cls}">{content}</div>')
         return '<div class="terminal-view">' + "".join(parts) + "</div>"
 
     rows = []
@@ -7512,6 +7832,9 @@ h2 {{ font-size:1.1rem; margin:16px 0 8px; color:#94a3b8; }}
 .terminal-view .t-league.hot {{ color:#86efac; }}
 .terminal-view .t-league.warm {{ color:#fde68a; }}
 .terminal-view .t-league.cold {{ color:#fca5a5; }}
+.terminal-view .t-position {{ color:#93c5fd; }}
+.terminal-view .t-form {{ color:#e2e8f0; }}
+.terminal-view .t-h2h {{ color:#fdba74; }}
 .terminal-view .t-critical {{ color:#fecaca; font-weight:700; }}
 .terminal-view .t-high {{ color:#fcd34d; }}
 .terminal-view .t-info {{ color:#94a3b8; }}
@@ -9417,6 +9740,7 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
             "away_form": data.get("away_form", ""),
             "home_pos": data.get("home_pos"),
             "away_pos": data.get("away_pos"),
+            "league_size": data.get("league_size"),
             "odds_home": data.get("odds_home"),
             "odds_draw": data.get("odds_draw"),
             "odds_away": data.get("odds_away"),
@@ -9428,6 +9752,7 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
             "h2h_home_wins": data.get("h2h_home_wins", 0),
             "h2h_draws": data.get("h2h_draws", 0),
             "h2h_away_wins": data.get("h2h_away_wins", 0),
+            "h2h_details": data.get("h2h_details") or [],
             "h2h_goals_for": data.get("h2h_goals_for", 0),
             "h2h_goals_against": data.get("h2h_goals_against", 0),
             "h2h_avg_total_goals": data.get("h2h_avg_total_goals", 0),
@@ -9798,6 +10123,14 @@ def run_forebet_predictions(links_path: str, show_reasoning: bool = True,
             if _mkt_parts:
                 _perf_str += f" | {' '.join(_mkt_parts)}"
             print(f"  {_perf_str}")
+
+        for _kind, _text in _team_context_lines(r):
+            if _kind == "position":
+                print(f"  {_position_line_ansi(r)}")
+            elif _kind == "form":
+                print(f"  {_form_line_ansi(r)}")
+            elif _kind == "h2h":
+                print(f"  {_h2h_upset_line_ansi(r)}")
 
         # ── Red flags: prominent, before the pick line ──
         for _rf in r.get("_red_flags") or []:

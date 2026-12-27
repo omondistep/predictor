@@ -68,6 +68,7 @@ class ForebetScraper:
             "away_form": "",
             "home_pos": None,
             "away_pos": None,
+            "league_size": None,
             "home_pts": None,
             "away_pts": None,
             "home_games_played": None,
@@ -375,6 +376,7 @@ class ForebetScraper:
         for table in tables:
             rows = table.find_all("tr")
             data_row_idx = 0
+            table_size = 0
             for row in rows:
                 cells = row.find_all("td")
                 if len(cells) < 2:
@@ -391,6 +393,8 @@ class ForebetScraper:
 
                 pos_text = row.get("data-pos", "")
                 pos = self._safe_int(pos_text) or data_row_idx
+                if pos_text or self._safe_int(first_text) is not None:
+                    table_size += 1
 
                 home_match = self._team_match(team_cell, self.data["home_team"])
                 away_match = self._team_match(team_cell, self.data["away_team"])
@@ -409,6 +413,9 @@ class ForebetScraper:
                     if gf is not None and ga is not None and gp and gp > 0:
                         self.data["away_avg_goals_for"] = round(gf / gp, 2)
                         self.data["away_avg_goals_against"] = round(ga / gp, 2)
+            if table_size:
+                self.data["league_size"] = max(self.data.get("league_size") or 0,
+                                               table_size)
 
     def _parse_h2h(self):
         """Extract head-to-head results.

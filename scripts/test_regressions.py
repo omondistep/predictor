@@ -85,6 +85,33 @@ def _parse_odds_only(html: str) -> dict:
     return s.data
 
 
+class TestStandingsParsing(unittest.TestCase):
+    def test_league_size_counts_team_rows_not_header(self):
+        s = ForebetScraper.__new__(ForebetScraper)
+        s.data = {k: None for k in (
+            "home_team", "away_team", "home_pos", "away_pos", "home_pts",
+            "away_pts", "home_games_played", "away_games_played",
+            "home_avg_goals_for", "home_avg_goals_against",
+            "away_avg_goals_for", "away_avg_goals_against", "league_size")}
+        s.data["home_team"] = "Alpha"
+        s.data["away_team"] = "Beta"
+        s.soup = BeautifulSoup(
+            '<table class="standings">'
+            '<tr><td></td><td>PTS</td><td>GP</td></tr>'
+            '<tr data-pos="1"><td>1</td><td>Alpha</td><td>10</td><td>5</td>'
+            '<td></td><td></td><td></td><td>12</td><td>4</td></tr>'
+            '<tr data-pos="2"><td>2</td><td>Beta</td><td>8</td><td>5</td>'
+            '<td></td><td></td><td></td><td>8</td><td>7</td></tr>'
+            '<tr data-pos="3"><td>3</td><td>Gamma</td><td>6</td><td>5</td>'
+            '<td></td><td></td><td></td><td>5</td><td>9</td></tr>'
+            '</table>',
+            "html.parser")
+        s._parse_standings()
+        self.assertEqual(s.data["home_pos"], 1)
+        self.assertEqual(s.data["away_pos"], 2)
+        self.assertEqual(s.data["league_size"], 3)
+
+
 class TestOddsParsing(unittest.TestCase):
     """The 9,393-row duplicate-price and 5,666-row favourite-mismatch bugs."""
 
@@ -2306,6 +2333,104 @@ class TestTerminalView(unittest.TestCase):
         self.assertIn("Exp: 1.8-1.1", text)
         self.assertIn("Forebet agrees — all three: Home ✓", text)
         self.assertIn("Kelly: 2.5%", text)
+
+    def test_team_context_shows_positions_and_last_six_form(self):
+        import predict as P
+        row = self._row()
+        row.update({
+            "home_pos": 18, "away_pos": 3, "league_size": 20,
+            "home_form": "WWDWLD", "away_form": "LLLDLW",
+        })
+        lines = P._compact_match_lines(row, 3)
+        kinds = [k for k, _ in lines]
+        self.assertIn("position", kinds)
+        self.assertIn("form", kinds)
+        text = "\n".join(t for _, t in lines)
+        self.assertIn("Table: Alpha Pos 18 • Beta Pos 3", text)
+        self.assertIn("Form (last 6): Alpha WWDWLD • Beta LLLDLW", text)
+
+        position_ansi = P._position_line_ansi(row)
+        self.assertIn("\033[1;31mPos 18\033[0m", position_ansi)
+        self.assertIn("\033[1;32mPos 3\033[0m", position_ansi)
+        form_ansi = P._form_line_ansi(row)
+        self.assertIn("\033[32mW\033[0m", form_ansi)
+        self.assertIn("\033[33mD\033[0m", form_ansi)
+        self.assertIn("\033[31mL\033[0m", form_ansi)
+
+        position_html = P._position_line_html(row)
+        self.assertIn('color:#ef4444;font-weight:700">Pos 18', position_html)
+        self.assertIn('color:#22c55e;font-weight:700">Pos 3', position_html)
+        form_html = P._form_line_html(row)
+        self.assertIn('color:#22c55e;font-weight:700">W</span>', form_html)
+        self.assertIn('color:#facc15;font-weight:700">D</span>', form_html)
+        self.assertIn('color:#ef4444;font-weight:700">L</span>', form_html)
+
+        with tempfile.TemporaryDirectory() as td:
+            out = P._write_html([row], [row["url"]], False, False,
+                                _save_to=Path(td) / "card.html")
+            html = out.read_text()
+        self.assertIn('class="t-position"', html)
+        self.assertIn('class="t-form"', html)
+        self.assertIn('color:#ef4444;font-weight:700">Pos 18</span>', html)
+        self.assertIn('color:#22c55e;font-weight:700">W</span>', html)
+
+    def test_h2h_upset_flags_weaker_side_win_in_match_year(self):
+        import predict as P
+        row = self._row()
+        row.update({
+            "date": "2026-12-28",
+            "home_pos": 5, "away_pos": 12, "league_size": 20,
+            "odds_home": 1.80, "odds_draw": 3.40, "odds_away": 4.20,
+            "forebet_pct": (55, 25, 20),
+            "_poisson_probs": (0.52, 0.25, 0.23),
+            "_ml": {"ml_prob_home": 0.50, "ml_prob_draw": 0.26,
+                    "ml_prob_away": 0.24},
+            "home_form": "WWWWWW", "away_form": "LLLLLL",
+            "h2h_details": [
+                {"date": "12/03/2026", "result": "L", "goals_for": 1,
+                 "goals_against": 2, "venue": "home"},
+                {"date": "05/10/2025", "result": "L", "goals_for": 0,
+                 "goals_against": 3, "venue": "away"},
+            ],
+        })
+        self.assertEqual(P._stronger_side(row), "home")
+        lines = P._compact_match_lines(row, 3)
+        kinds = [k for k, _ in lines]
+        self.assertIn("h2h", kinds)
+        text = "\n".join(t for _, t in lines)
+        self.assertIn("H2H 2026: weaker side Beta upset Alpha 2-1 (12/03)", text)
+
+        ansi = P._h2h_upset_line_ansi(row)
+        self.assertIn("\033[1;32mBeta\033[0m", ansi)
+        self.assertIn("\033[1;31mAlpha\033[0m", ansi)
+        html_line = P._h2h_upset_line_html(row)
+        self.assertIn('color:#22c55e;font-weight:700">Beta</span>', html_line)
+        self.assertIn('color:#ef4444;font-weight:700">Alpha</span>', html_line)
+
+        with tempfile.TemporaryDirectory() as td:
+            out = P._write_html([row], [row["url"]], False, False,
+                                _save_to=Path(td) / "card.html")
+            html = out.read_text()
+        self.assertIn('class="t-h2h"', html)
+        self.assertIn("weaker side", html)
+
+    def test_h2h_upset_requires_same_year(self):
+        import predict as P
+        row = self._row()
+        row.update({
+            "date": "2026-12-28",
+            "home_pos": 5, "away_pos": 12, "league_size": 20,
+            "odds_home": 1.80, "odds_draw": 3.40, "odds_away": 4.20,
+            "forebet_pct": (55, 25, 20),
+            "home_form": "WWWWWW", "away_form": "LLLLLL",
+            "h2h_details": [
+                {"date": "12/03/2025", "result": "L", "goals_for": 1,
+                 "goals_against": 2, "venue": "home"},
+            ],
+        })
+        self.assertIsNone(P._h2h_upset_text(row))
+        kinds = [k for k, _ in P._compact_match_lines(row, 3)]
+        self.assertNotIn("h2h", kinds)
 
     def test_html_leads_with_terminal_view_and_collapses_the_rest(self):
         import predict as P
